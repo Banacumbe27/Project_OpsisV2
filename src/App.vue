@@ -1,0 +1,174 @@
+<script setup>
+import { computed, ref, watch } from 'vue'
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
+import { open } from '@tauri-apps/plugin-dialog'
+import ViewGrid from './ViewGrid.vue'
+
+const settingsOpen = ref(false)
+const settingsSection = ref('Library')
+const folders = ref(JSON.parse(localStorage.getItem('opsis-folders') || '[]').map(f => ({ ...f, enabled: f.enabled !== false, error: '' })))
+const selected = ref([])
+const anchor = ref(null)
+const editing = ref(null)
+function saveFolders() { localStorage.setItem('opsis-folders', JSON.stringify(folders.value.map(({ path, recursive, enabled }) => ({ path, recursive, enabled })))) }
+async function validate(folder) {
+  if (!folder.path.trim()) { folder.error = 'Enter a folder path'; return }
+  const path = folder.path
+  try { await invoke('validate_folder', { path }); if (folder.path === path) folder.error = '' }
+  catch (e) { if (folder.path === path) folder.error = String(e) }
+  saveFolders()
+}
+folders.value.forEach(validate)
+function addFolder() { folders.value.push({ path: '', recursive: true, enabled: true, error: '' }); selected.value = [folders.value.length - 1]; editing.value = folders.value.length - 1 }
+function removeFolders() { folders.value = folders.value.filter((_, i) => !selected.value.includes(i)); selected.value = []; anchor.value = null; editing.value = null; saveFolders() }
+function selectFolder(i, event) {
+  if (event.shiftKey && anchor.value !== null) { const a = Math.min(anchor.value, i), b = Math.max(anchor.value, i); selected.value = Array.from({ length: b - a + 1 }, (_, n) => a + n) }
+  else if (event.metaKey || event.ctrlKey) { selected.value = selected.value.includes(i) ? selected.value.filter(n => n !== i) : [...selected.value, i]; anchor.value = i }
+  else { selected.value = [i]; anchor.value = i }
+}
+async function browse(folder) { try { const path = await open({ directory: true, multiple: false }); if (path) { folder.path = path; await validate(folder) } } catch (e) { folder.error = String(e) } }
+function finishEdit(folder) { editing.value = null; validate(folder); saveFolders() }
+const query = ref('')
+const files = ref([])
+const loading = ref(false)
+const error = ref('')
+const view = ref('photos')
+const trail = ref([])
+const folderContents = ref({ folders: [], photos: [], skipped: 0 })
+const folderError = ref('')
+const folderLoading = ref(false)
+const includeSubfolders = ref(false)
+const sortBy = ref('name')
+let browseId = 0
+const sortedFolders = computed(() => [...folderContents.value.folders].sort((a, b) => a.name.localeCompare(b.name)))
+const folderPhotos = computed(() => {
+  const items = [...folderContents.value.photos].filter(photo => photo.name.toLowerCase().includes(query.value.trim().toLowerCase()))
+  items.sort((a, b) => sortBy.value === 'date' ? b.modified - a.modified || a.name.localeCompare(b.name) : sortBy.value === 'type' ? (a.name.split('.').pop().toLowerCase().localeCompare(b.name.split('.').pop().toLowerCase()) || a.name.localeCompare(b.name)) : a.name.localeCompare(b.name))
+  return items.map(photo => ({ ...photo, url: convertFileSrc(photo.path) }))
+})
+function showFolders() { view.value = 'folders'; trail.value = [] }
+function openFolder(folder) { trail.value = [...trail.value, folder] }
+async function loadFolder() {
+  const id = ++browseId
+  const current = trail.value.at(-1)
+  folderContents.value = { folders: [], photos: [], skipped: 0 }
+  folderError.value = ''
+  if (!current) { folderLoading.value = false; return }
+  folderLoading.value = true
+  try {
+    const result = await invoke('browse_folder', { path: current.path, recursive: includeSubfolders.value })
+    if (id === browseId) folderContents.value = result
+  } catch (e) { if (id === browseId) folderError.value = String(e) }
+  finally { if (id === browseId) folderLoading.value = false }
+}
+watch([trail, includeSubfolders], loadFolder)
+watch(() => folders.value.filter(f => f.enabled && f.path.trim()).map(f => f.path), paths => {
+  if (trail.value.length && !paths.includes(trail.value[0].path)) trail.value = []
+})
+async function openInFinder() {
+  try { await invoke('open_folder', { path: trail.value.at(-1).path }) }
+  catch (e) { folderError.value = String(e) }
+}
+async function openTrash() {
+  try { await invoke('open_system_trash') }
+  catch (e) { error.value = `Could not open system Trash: ${String(e)}`; view.value = 'photos' }
+}
+
+const photos = computed(() => files.value.map(path => ({ path, name: path.split(/[\\/]/).pop(), url: convertFileSrc(path) })))
+const filteredPhotos = computed(() => photos.value.filter(photo => photo.name.toLowerCase().includes(query.value.trim().toLowerCase())))
+
+async function loadPhotos() {
+  const scanId = ++latestScan
+  loading.value = true
+  error.value = ''
+  files.value = []
+  const seen = new Set()
+  try {
+    const sources = folders.value.filter(folder => folder.enabled && folder.path.trim() && !folder.error)
+    const results = await Promise.allSettled(sources.map(folder => {
+      const onBatch = new Channel()
+      onBatch.onmessage = batch => {
+        if (scanId !== latestScan) return
+        const fresh = batch.filter(path => { if (seen.has(path)) return false; seen.add(path); return true })
+        if (fresh.length) files.value.push(...fresh)
+      }
+      return invoke('scan_photos', { path: folder.path, recursive: folder.recursive !== false, onBatch })
+    }))
+    if (scanId !== latestScan) return
+    const skipped = results.reduce((count, result) => count + (result.status === 'fulfilled' ? result.value : 1), 0)
+    if (skipped) error.value = `Some folders could not be accessed (${skipped} skipped).`
+  } catch (e) {
+    if (scanId === latestScan) error.value = `Could not load local photos: ${String(e)}`
+  } finally {
+    if (scanId === latestScan) loading.value = false
+  }
+}
+let latestScan = 0
+watch(() => JSON.stringify(folders.value.filter(folder => folder.enabled && folder.path.trim() && !folder.error).map(folder => [folder.path, folder.recursive !== false])), loadPhotos, { immediate: true })
+</script>
+
+<template>
+  <div class="app-shell">
+    <div v-if="settingsOpen" class="settings-overlay" @click.self="settingsOpen = false" @keydown.esc="settingsOpen = false">
+      <section class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <aside class="settings-sidebar"><h2 id="settings-title">Settings</h2><button v-for="section in ['Library', 'Appearance', 'About']" :key="section" type="button" :class="['settings-nav', { selected: settingsSection === section }]" @click="settingsSection = section">{{ section }}</button></aside>
+        <div class="settings-content"><button class="settings-close" type="button" aria-label="Close settings" @click="settingsOpen = false">×</button><h2>{{ settingsSection }}</h2><div v-if="settingsSection === 'Library'" class="folder-box"><div class="folder-title">Selected folders</div><div class="folder-list"><div v-for="(folder, i) in folders" :key="i" :class="['folder-row', { chosen: selected.includes(i), invalid: folder.error, disabled: !folder.enabled }]" @click="selectFolder(i, $event)"><input v-if="editing === i" v-model="folder.path" class="folder-input" aria-label="Folder path" @click.stop @blur="finishEdit(folder)" @keydown.enter="finishEdit(folder)" @keydown.esc="finishEdit(folder)"><span v-else class="folder-path" :title="folder.path" @dblclick.stop="editing = i">{{ folder.path || 'Double-click to enter a folder path' }}</span><button type="button" class="visibility-button" :aria-label="folder.enabled ? 'Disable folder' : 'Enable folder'" :title="folder.enabled ? 'Disable folder' : 'Enable folder'" @click.stop="folder.enabled = !folder.enabled; saveFolders()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path v-if="!folder.enabled" d="M4 4l16 16"/></svg></button><span v-if="folder.error" class="folder-error" :title="folder.error" :aria-label="folder.error" tabindex="0">!</span><label class="recursive" @click.stop><input v-model="folder.recursive" type="checkbox" @change="saveFolders"> Recursive</label><button type="button" class="browse" @click.stop="browse(folder)">Browse</button></div><p v-if="!folders.length" class="folder-placeholder">No folders added yet.</p></div><div class="folder-actions"><button type="button" aria-label="Add folder" @click="addFolder">+</button><button type="button" aria-label="Remove selected folders" :disabled="!selected.length" @click="removeFolders">−</button></div></div><p v-else-if="settingsSection === 'Appearance'">Customize the look of your gallery here.</p><p v-else>Opsis photo gallery.</p></div>
+      </section>
+    </div>
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark">◉</span><span>opsis</span><span class="brand-dot">.</span></div>
+      <nav class="side-nav" aria-label="Main navigation">
+        <button :class="['nav-item', { active: view === 'photos' }]" type="button" @click="view = 'photos'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="5" width="18" height="15" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="m4 18 5-5 3 3 3-4 5 6"/></svg><span>All Photos</span></button>
+        <button :class="['nav-item', { active: view === 'folders' }]" type="button" @click="showFolders"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H10l2 2h7.5A1.5 1.5 0 0 1 21 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/></svg><span>Folders</span></button>
+        <button class="nav-item" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20.8 8.8c0 5.2-8.8 10.2-8.8 10.2S3.2 14 3.2 8.8A4.3 4.3 0 0 1 12 6.9a4.3 4.3 0 0 1 8.8 1.9Z"/></svg><span>Favorites</span></button>
+        <button class="nav-item" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Recently Added</span></button>
+        <button class="nav-item" type="button" @click="openTrash"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg><span>Trash</span></button>
+        <button class="nav-item settings-item" type="button" @click="settingsOpen = true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-1.7 2.94-.09-.03a1.7 1.7 0 0 0-1.82.38l-.07.07h-3.4l-.03-.1a1.7 1.7 0 0 0-1.34-1.26l-.1-.02-2.94-1.7.03-.09a1.7 1.7 0 0 0-.38-1.82l-.07-.07v-3.4l.1-.03a1.7 1.7 0 0 0 1.26-1.34l.02-.1 1.7-2.94.09.03a1.7 1.7 0 0 0 1.82-.38l.07-.07h3.4l.03.1a1.7 1.7 0 0 0 1.34 1.26l.1.02 2.94 1.7-.03.09a1.7 1.7 0 0 0 .38 1.82l.07.07v3.4l-.1.03a1.7 1.7 0 0 0-1.26 1.34Z" transform="translate(-1.5 -1.5) scale(1.125)"/></svg><span>Settings</span></button>
+      </nav>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <h1 class="topbar-title">{{ view === 'folders' ? 'Folders' : 'Library' }}<span>.</span></h1>
+        <label class="search-box">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.2 4.2" stroke-linecap="round"/></svg>
+          <input v-model="query" type="search" placeholder="Search" aria-label="Search photos by name">
+        </label>
+      </header>
+      <section v-if="view === 'photos'" class="library">
+        <div class="section-heading"><div><span class="section-title">All photos</span><span class="photo-count">{{ filteredPhotos.length }}</span></div></div>
+        <p v-if="loading" class="scan-status" role="status"><span class="spinner" aria-hidden="true"></span> Loading photos…</p>
+        <p v-if="error" class="notice" role="status">{{ error }}</p>
+        <ViewGrid :photos="filteredPhotos" @photos-changed="loadPhotos" />
+        <p v-if="!folders.some(f => f.enabled && f.path.trim()) && !loading && !error" class="empty">No folders selected. <button type="button" class="empty-link" @click="settingsSection = 'Library'; settingsOpen = true">Choose folders</button> to display your photos.</p>
+        <p v-else-if="!loading && !filteredPhotos.length && query" class="empty">No photos match “{{ query }}”.</p>
+      </section>
+      <section v-else class="library">
+        <div class="folder-heading"><button class="load-button" type="button" @click="settingsSection = 'Library'; settingsOpen = true">＋ Add folder</button></div>
+        <nav class="folder-breadcrumb" aria-label="Folder path"><button @click="trail = []">Folders</button><template v-for="(part, i) in trail" :key="part.path"><span>/</span><button @click="trail = trail.slice(0, i + 1)">{{ part.name }}</button></template></nav>
+        <template v-if="!trail.length">
+          <p v-if="!folders.some(f => f.enabled && f.path.trim())" class="empty">No folders added yet. Add one in Settings.</p>
+          <div class="folder-cards"><button v-for="folder in folders.filter(f => f.enabled && f.path.trim())" :key="folder.path" class="folder-card" @click="openFolder({ path: folder.path, name: folder.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || folder.path })"><span>📁</span><strong>{{ folder.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || folder.path }}</strong><small>{{ folder.path }}</small><small v-if="folder.error">{{ folder.error }}</small></button></div>
+        </template>
+        <template v-else>
+          <div class="folder-tools"><label><input v-model="includeSubfolders" type="checkbox"> Include photos from subfolders</label><label>Sort <select v-model="sortBy"><option value="name">Name</option><option value="date">Date modified</option><option value="type">File type</option></select></label><button class="load-button" @click="openInFinder">Open in Finder</button></div>
+          <p v-if="folderError" class="notice" role="status">Could not open folder: {{ folderError }}</p><p v-else-if="folderContents.skipped" class="notice">Some subfolders could not be accessed ({{ folderContents.skipped }} skipped).</p>
+          <p v-if="folderLoading">Loading folder…</p>
+          <template v-else><div class="folder-cards"><button v-for="folder in sortedFolders" :key="folder.path" class="folder-card" @click="openFolder(folder)"><span>📁</span><strong>{{ folder.name }}</strong></button></div><div class="section-heading"><span class="section-title">Photos <span class="photo-count">{{ folderPhotos.length }}</span></span></div><ViewGrid :photos="folderPhotos" @photos-changed="loadPhotos(); loadFolder()" /><p v-if="!folderPhotos.length && !folderError" class="empty">{{ query ? 'No photos match your search.' : 'No photos in this folder.' }}</p></template>
+        </template>
+      </section>
+    </main>
+  </div>
+</template>
+
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
+.scan-status{display:flex;align-items:center;gap:10px;color:#aeb5af;font-size:13px}.spinner{width:16px;height:16px;border:2px solid #465047;border-top-color:#b5d2bf;border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation-duration:2s}}
+.folder-heading,.folder-tools{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}.folder-heading{margin-bottom:30px}.folder-breadcrumb{display:flex;gap:10px;align-items:center;flex-wrap:wrap;color:#909990;margin-bottom:30px}.folder-breadcrumb button{border:0;background:none;color:#bad9c3;cursor:pointer;font:inherit;padding:0}.folder-tools{justify-content:flex-start;margin-bottom:24px;color:#c5ccc6;font-size:13px}.folder-tools select{background:#262b28;color:#eee;border:1px solid #555;border-radius:5px;padding:7px}.folder-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;margin-bottom:30px}.folder-card{display:flex;flex-direction:column;align-items:flex-start;gap:8px;text-align:left;background:#252925;color:#e7eae7;border:1px solid #393f39;border-radius:8px;padding:16px;cursor:pointer;min-width:0}.folder-card:hover{background:#303b32}.folder-card span{font-size:25px}.folder-card strong,.folder-card small{max-width:100%;overflow:hidden;text-overflow:ellipsis}.folder-card small{color:#a7b3a9;white-space:nowrap}
+.folder-row.disabled .folder-path,.folder-row.disabled .folder-input,.folder-row.disabled .recursive,.folder-row.disabled .browse{opacity:.4}.visibility-button{display:grid;place-items:center;border:0;background:transparent;color:#bfc9c1;cursor:pointer;padding:4px;flex:none}.visibility-button svg{width:18px;height:18px}.folder-box{border:1px solid #464a47;border-radius:9px;overflow:hidden}.folder-title{padding:12px 14px;font-size:13px;font-weight:700;background:#292c29}.folder-list{height:200px;overflow:auto;background:#202220}.folder-row{display:flex;align-items:center;gap:8px;min-height:42px;padding:5px 9px;background:#222522;font-size:12px}.folder-row:nth-child(even){background:#2b2e2b}.folder-row.invalid{background:#503039}.folder-row.chosen{outline:1px solid #9bbba4;outline-offset:-1px;background:#3a5142}.folder-row.invalid.chosen{background:#664047}.folder-path,.folder-input{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.folder-path{cursor:default}.folder-input{color:#eee;background:#161816;border:1px solid #87ad94;border-radius:3px;padding:5px}.folder-error{color:#ffb6bd;border:1px solid #e3939a;border-radius:50%;width:17px;height:17px;text-align:center;flex:none}.recursive{display:flex;align-items:center;gap:3px;color:#c3c6c3;white-space:nowrap}.recursive input{accent-color:#9fc7af}.browse,.folder-actions button{border:1px solid #555b56;background:#343834;color:#eee;border-radius:4px;cursor:pointer;padding:5px 8px;font-size:12px}.folder-placeholder{padding:15px;margin:0}.folder-actions{display:flex;justify-content:flex-end;gap:5px;padding:7px;background:#191b19}.folder-actions button{font-size:18px;width:32px;line-height:20px;padding:1px}.folder-actions button:disabled{opacity:.4;cursor:default}.settings-content{min-width:0}
+
+.empty-link{border:0;padding:0;background:none;color:#a8cfb6;font:inherit;cursor:pointer;text-decoration:underline;text-underline-offset:3px}.empty-link:hover{color:#d2ecda}
+.settings-overlay{position:fixed;inset:0;z-index:10;display:grid;place-items:center;background:rgba(0,0,0,.65);padding:24px}.settings-dialog{width:min(720px,100%);min-height:430px;display:flex;background:#1d1e1d;border:1px solid #393d3a;border-radius:14px;box-shadow:0 20px 80px #0009;overflow:hidden}.settings-sidebar{width:200px;flex:none;background:#161716;padding:28px 14px}.settings-sidebar h2{font-size:18px;margin:0 12px 28px}.settings-nav{display:block;width:100%;text-align:left;border:0;border-radius:7px;padding:12px;color:#b9bdb9;background:transparent;cursor:pointer;font:inherit;font-size:14px}.settings-nav:hover,.settings-nav.selected{background:#303732;color:#c2dfcb}.settings-content{position:relative;flex:1;padding:54px 36px}.settings-content h2{font-size:25px;margin:0 0 16px}.settings-content p{font-size:14px;color:#929692}.settings-close{position:absolute;top:18px;right:20px;width:34px;height:34px;border:0;border-radius:50%;background:#303330;color:#ddd;font-size:24px;line-height:1;cursor:pointer}.settings-close:hover{background:#444a45}
+
+:root{font-family:'DM Sans',sans-serif;color:#f1f1ef;background:#171717;font-synthesis:none}*{box-sizing:border-box}body{margin:0}button,input{font:inherit}.app-shell{min-height:100vh;display:flex}.sidebar{width:230px;flex:none;background:#101010;border-right:1px solid #2a2a2a;padding:34px 18px 24px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}.brand{font-family:Manrope,sans-serif;font-weight:800;font-size:25px;letter-spacing:-1.7px;display:flex;align-items:center;padding:0 12px;margin-bottom:72px}.brand-mark{font-size:25px;color:#90b4a0;margin-right:10px;letter-spacing:0}.brand-dot,h1 span{color:#9fc7af}.sidebar-label,.eyebrow,.section-meta,.sidebar-footer,.gallery-footer{font-size:10px;font-weight:700;letter-spacing:.15em;color:#747773}.sidebar-label{padding:0 12px;margin-bottom:16px}.side-nav{display:flex;flex-direction:column;gap:5px}.nav-item{width:100%;border:0;background:transparent;color:#c4c7c4;text-align:left;cursor:pointer;height:46px;display:flex;align-items:center;gap:13px;padding:0 13px;border-radius:8px;font-size:14px;font-weight:600}.nav-item svg{width:19px;height:19px}.nav-item.active{background:#262b28;color:#b5d2bf}.settings-item{margin-top:auto}.sidebar-note{margin:35px 12px;color:#777b77;font-size:13px;line-height:1.7}.sidebar-footer{margin-top:auto;padding:0 12px;font-size:9px;letter-spacing:.1em;white-space:nowrap}.status-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#8eaf99;margin-right:7px;vertical-align:middle}.main-content{min-width:0;flex:1}.topbar{height:88px;display:flex;align-items:center;justify-content:flex-end;padding:0 48px;border-bottom:1px solid #2b2b2b;gap:20px}.breadcrumb{font-size:11px;letter-spacing:.12em;color:#767a76;font-weight:700;white-space:nowrap}.breadcrumb-slash{color:#484b48;margin:0 13px}.breadcrumb strong{color:#d4d6d3;letter-spacing:0;font-size:13px}.topbar-title{font-family:Manrope,sans-serif;font-weight:800;font-size:30px;letter-spacing:-.04em;margin:0;color:#e5e8e5}.topbar-title span{color:#9fc7af}.search-box{margin-left:auto;width:300px;height:43px;border:1px solid #4b504d;background:#111;border-radius:24px;display:flex;align-items:center;gap:10px;padding:0 15px;color:#9a9e9b;transition:border-color .2s,box-shadow .2s}.search-box:focus-within{border-color:#72a9c9;box-shadow:0 0 0 3px #2c6383}.search-box svg{width:19px;height:19px;flex:none}.search-box input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:#eee;font-size:14px}.search-box input::placeholder{color:#929593}.search-hint{font-size:10px;color:#777;border:1px solid #414441;border-radius:4px;padding:2px 5px;white-space:nowrap}.library{padding:58px 48px 28px;max-width:1800px;margin:auto}.library-heading{display:flex;align-items:end;justify-content:space-between;gap:24px;margin-bottom:60px}.eyebrow{color:#91ad99;margin:0 0 17px}h1{font-family:Manrope,sans-serif;font-weight:600;font-size:clamp(42px,5vw,64px);letter-spacing:-.055em;line-height:1;margin:0}.subtitle{font-size:14px;color:#929692;margin:17px 0 0}.load-button{border:1px solid #535a54;background:transparent;color:#e7eae7;border-radius:7px;padding:11px 15px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}.load-button:hover{background:#292f2a}.load-button:disabled{opacity:.6;cursor:wait}.load-button span{font-size:17px;vertical-align:-1px;margin-right:5px}.section-heading{display:flex;justify-content:space-between;align-items:center;margin-bottom:17px}.section-title{font-size:14px;font-weight:700}.photo-count{font-size:11px;color:#a5aaa5;background:#303330;border-radius:20px;padding:3px 8px;margin-left:10px}.section-meta{font-size:9px}.notice{color:#d2b99a;font-size:13px}.empty{padding:60px 0;color:#999;text-align:center}.gallery-footer{display:flex;justify-content:space-between;margin-top:36px;font-size:9px;color:#656965}@media(max-width:700px){.sidebar{width:68px;padding:28px 10px}.brand{padding:0;justify-content:center;margin-bottom:60px}.brand-mark{margin:0}.brand>span:not(.brand-mark),.sidebar-label,.nav-item span,.sidebar-note,.sidebar-footer{display:none}.nav-item{justify-content:center;padding:0}.side-nav{flex:1}.topbar{height:72px;padding:0 20px}.breadcrumb{display:none}.topbar-title span{color:#9fc7af}.search-box{margin-left:auto;width:min(100%,300px)}.library{padding:42px 20px 24px}.library-heading{margin-bottom:42px}.subtitle{max-width:200px;line-height:1.5}.section-meta{display:none}}@media(max-width:420px){.library-heading{align-items:start;flex-direction:column}.load-button{margin-top:4px}}
+</style>
