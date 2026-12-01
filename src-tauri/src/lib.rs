@@ -1,5 +1,69 @@
 mod search;
 use tauri_plugin_opener::OpenerExt;
+use tauri::Manager;
+
+#[tauri::command]
+fn open_full_disk_access_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            .status().map_err(|e| e.to_string())?;
+        if status.success() { Ok(()) } else { Err("Could not open System Settings".into()) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    { Err("Full Disk Access settings are only available on macOS.".into()) }
+}
+
+#[derive(serde::Serialize)]
+struct TrashedPhoto { path: String, name: String, modified: Option<u64>, size: Option<u64> }
+
+#[tauri::command]
+async fn list_trashed_photos(app: tauri::AppHandle) -> Result<Vec<TrashedPhoto>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let paths: Vec<std::path::PathBuf> = {
+            let home = app.path().home_dir().map_err(|e| e.to_string())?;
+            let trash_dir = home.join(".Trash");
+            let entries = std::fs::read_dir(&trash_dir).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1) {
+                    "macOS denied access to Trash. Allow Opsis in System Settings → Privacy & Security → Full Disk Access, then restart the app.".to_owned()
+                } else {
+                    format!("Cannot read the system Trash: {e}")
+                }
+            })?;
+            entries.filter_map(Result::ok).map(|entry| entry.path()).collect()
+        };
+        #[cfg(target_os = "windows")]
+        let paths: Vec<std::path::PathBuf> = {
+            let mut paths = Vec::new();
+            for item in trash::os_limited::list().map_err(|e| e.to_string())? {
+                let name = std::path::Path::new(&item.name);
+                let is_photo = name.extension().and_then(|s| s.to_str()).is_some_and(|s| ["jpg", "jpeg", "png", "webp"].contains(&s.to_ascii_lowercase().as_str()));
+                if !is_photo { continue; }
+                let path = std::path::PathBuf::from(item.id);
+                if !path.is_file() { return Err("Windows Recycle Bin items cannot yet be displayed in Opsis.".into()); }
+                paths.push(path);
+            }
+            paths
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        return Err("Reading the system Trash is currently supported on macOS and Windows.".into());
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let mut photos = Vec::new();
+            for path in paths {
+                let Some(extension) = path.extension().and_then(|s| s.to_str()) else { continue };
+                if !["jpg", "jpeg", "png", "webp"].contains(&extension.to_ascii_lowercase().as_str()) { continue; }
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue };
+                if !metadata.file_type().is_file() { continue; }
+                app.asset_protocol_scope().allow_file(&path).map_err(|e| e.to_string())?;
+                photos.push(TrashedPhoto { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), path: path.to_string_lossy().into_owned(), modified: metadata.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()), size: Some(metadata.len()) });
+            }
+            Ok(photos)
+        }
+    }).await.map_err(|e| e.to_string())?
+}
 
 #[tauri::command]
 fn open_system_trash() -> Result<(), String> {
@@ -81,7 +145,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![search::search, search::scan_photos, search::browse_folder, validate_folder, open_folder, reveal_photo, photo_info, copy_photo, trash_photos, open_system_trash])
+        .invoke_handler(tauri::generate_handler![search::search, search::scan_photos, search::browse_folder, validate_folder, open_folder, reveal_photo, photo_info, copy_photo, trash_photos, open_system_trash, list_trashed_photos, open_full_disk_access_settings])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

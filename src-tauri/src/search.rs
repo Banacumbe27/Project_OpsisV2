@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use walkdir::WalkDir;
+use tauri::Manager;
 
 #[derive(serde::Serialize)]
 pub struct SearchResult {
@@ -8,14 +9,21 @@ pub struct SearchResult {
 }
 
 #[derive(serde::Serialize)]
-pub struct FolderItem { path: String, name: String, modified: u64 }
+pub struct FolderItem { path: String, name: String, modified: Option<u64>, size: Option<u64> }
+
+fn folder_item(entry: &walkdir::DirEntry) -> FolderItem {
+    let metadata = entry.metadata().ok();
+    FolderItem { path: entry.path().to_string_lossy().into_owned(), name: entry.file_name().to_string_lossy().into_owned(), modified: metadata.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()), size: metadata.map(|m| m.len()) }
+}
 
 #[derive(serde::Serialize)]
 pub struct FolderContents { folders: Vec<FolderItem>, photos: Vec<FolderItem>, skipped: usize }
 
 #[tauri::command]
-pub async fn browse_folder(path: String, recursive: bool) -> Result<FolderContents, String> {
+pub async fn browse_folder(app: tauri::AppHandle, path: String, recursive: bool) -> Result<FolderContents, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        std::fs::read_dir(&path).map_err(|e| e.to_string())?;
+        app.asset_protocol_scope().allow_directory(&path, recursive).map_err(|e| e.to_string())?;
         let mut contents = FolderContents { folders: Vec::new(), photos: Vec::new(), skipped: 0 };
         let mut walk = WalkDir::new(&path).follow_links(false).min_depth(1);
         if !recursive { walk = walk.max_depth(1); }
@@ -28,11 +36,7 @@ pub async fn browse_folder(path: String, recursive: bool) -> Result<FolderConten
             let is_folder = entry.file_type().is_dir() && entry.depth() == 1;
             let is_photo = entry.file_type().is_file() && entry.path().extension().and_then(|s| s.to_str()).is_some_and(|s| ["jpg", "jpeg", "png", "webp"].contains(&s.to_ascii_lowercase().as_str()));
             if !is_folder && !is_photo { continue; }
-            let item = FolderItem {
-                path: entry.path().to_string_lossy().into_owned(),
-                name: entry.file_name().to_string_lossy().into_owned(),
-                modified: entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()),
-            };
+            let item = folder_item(&entry);
             if is_folder { contents.folders.push(item); } else { contents.photos.push(item); }
         }
         Ok(contents)
@@ -84,8 +88,10 @@ pub async fn search(folders: Vec<String>, filetypes: Vec<String>, recursive: Opt
 }
 
 #[tauri::command]
-pub async fn scan_photos(path: String, recursive: bool, on_batch: tauri::ipc::Channel<Vec<String>>) -> Result<usize, String> {
+pub async fn scan_photos(app: tauri::AppHandle, path: String, recursive: bool, on_batch: tauri::ipc::Channel<Vec<FolderItem>>) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        std::fs::read_dir(&path).map_err(|e| e.to_string())?;
+        app.asset_protocol_scope().allow_directory(&path, recursive).map_err(|e| e.to_string())?;
         let mut walk = WalkDir::new(path).follow_links(false);
         if !recursive { walk = walk.max_depth(1); }
         let mut batch = Vec::with_capacity(64);
@@ -97,7 +103,7 @@ pub async fn scan_photos(path: String, recursive: bool, on_batch: tauri::ipc::Ch
                 Err(e) => return Err(e.to_string()),
             };
             if entry.file_type().is_file() && entry.path().extension().and_then(|s| s.to_str()).is_some_and(|s| ["jpg", "jpeg", "png", "webp"].contains(&s.to_ascii_lowercase().as_str())) {
-                batch.push(entry.path().to_string_lossy().into_owned());
+                batch.push(folder_item(&entry));
                 if batch.len() >= 64 { on_batch.send(std::mem::take(&mut batch)).map_err(|e| e.to_string())?; }
             }
         }

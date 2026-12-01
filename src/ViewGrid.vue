@@ -3,7 +3,7 @@ import { ref, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { confirm } from '@tauri-apps/plugin-dialog'
 
-const props = defineProps({ photos: { type: Array, default: () => [] } })
+const props = defineProps({ photos: { type: Array, default: () => [] }, settings: { type: Object, required: true }, readOnly: { type: Boolean, default: false } })
 const emit = defineEmits(['photos-changed'])
 const selected = ref(new Set())
 let anchor = null
@@ -31,6 +31,7 @@ let trigger = null
 
 async function showMenu(event, photo) {
   event.preventDefault()
+  if (props.readOnly) return
   trigger = event.currentTarget
   if (!selected.value.has(photo.path)) { selected.value = new Set([photo.path]); anchor = photo.path }
   message.value = ''
@@ -96,11 +97,12 @@ onBeforeUnmount(() => { document.removeEventListener('pointerdown', onPointer); 
 </script>
 
 <template>
-  <div class="view-grid">
-    <figure v-for="photo in photos" :key="photo.url" :class="['photo', { selected: selected.has(photo.path) }]" tabindex="0" role="button" :aria-pressed="selected.has(photo.path)" :aria-label="`${photo.name}, open photo actions with Shift+F10`" @click="selectPhoto($event, photo)" @dblclick="trigger = $event.currentTarget; preview = photo" @keydown.enter.prevent="selectPhoto($event, photo)" @keydown.space.prevent="selectPhoto($event, photo)" @contextmenu="showMenu($event, photo)" @keydown.shift.f10.prevent="showMenu($event, photo)" @keydown.context-menu.prevent="showMenu($event, photo)">
+    <div :class="settings.mode === 'list' ? 'view-list' : 'view-grid'" :style="{ '--columns': settings.columns }">
+    <figure v-for="photo in photos" :key="photo.url" :class="['photo', { selected: selected.has(photo.path) }]" tabindex="0" role="button" :aria-pressed="selected.has(photo.path)" :aria-label="readOnly ? photo.name : `${photo.name}, open photo actions with Shift+F10`" @click="selectPhoto($event, photo)" @dblclick="trigger = $event.currentTarget; preview = photo" @keydown.enter.prevent="selectPhoto($event, photo)" @keydown.space.prevent="selectPhoto($event, photo)" @contextmenu="showMenu($event, photo)" @keydown.shift.f10.prevent="showMenu($event, photo)" @keydown.context-menu.prevent="showMenu($event, photo)">
       <img :src="photo.url" :alt="photo.name" loading="lazy">
+      <figcaption v-if="settings.mode === 'list'"><strong>{{ photo.name }}</strong><span>{{ photo.modified != null ? new Date(photo.modified * 1000).toLocaleDateString() : 'Date unavailable' }}</span><span>{{ photo.size != null ? `${(photo.size / 1024 / 1024).toFixed(2)} MB` : 'Size unavailable' }}</span><span>{{ photo.name.split('.').pop().toUpperCase() }}</span></figcaption>
     </figure>
-  </div>
+    </div>
   <Teleport to="body">
     <div v-if="menu" ref="menuElement" class="photo-menu" role="menu" aria-label="Photo actions" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @keydown="menuKey">
       <template v-if="selected.size === 1"><button role="menuitem" @click="action('view')">Open</button>
@@ -120,6 +122,7 @@ onBeforeUnmount(() => { document.removeEventListener('pointerdown', onPointer); 
 </template>
 
 <style scoped>
+.view-grid{grid-template-columns:repeat(var(--columns),minmax(0,1fr)) !important}.view-list{display:flex;flex-direction:column;gap:4px}.view-list .photo{display:flex;align-items:center;aspect-ratio:auto;height:64px;gap:14px;padding:6px;background:#222622;cursor:pointer}.view-list .photo img{width:52px;height:52px;object-fit:cover;border-radius:3px;flex:none}.view-list figcaption{display:grid;grid-template-columns:minmax(100px,2fr) repeat(3,minmax(65px,1fr));gap:10px;align-items:center;width:100%;font-size:12px;color:#adb6af}.view-list figcaption strong{color:#ecf0ed;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}@media(max-width:700px){.view-grid{grid-template-columns:repeat(min(var(--columns), 3),minmax(0,1fr)) !important}.view-list figcaption{grid-template-columns:minmax(100px,1fr) auto}.view-list figcaption span:nth-of-type(2),.view-list figcaption span:nth-of-type(3){display:none}}
 .photo-menu button.destructive{color:#f2a9b3;border-top:1px solid #555;margin-top:5px;border-radius:0;padding-top:12px}.photo-menu button.destructive:hover,.photo-menu button.destructive:focus-visible{background:#58343c}.info-panel{position:fixed;right:0;top:0;bottom:0;z-index:990;width:min(360px,100vw);padding:28px;background:#222722;border-left:1px solid #465047;box-shadow:-8px 0 30px #0008;overflow:auto;color:#eee}.info-panel h2{margin:0 0 28px}.info-panel dt{color:#9ba99e;font-size:12px;margin-top:18px}.info-panel dd{margin:5px 0;overflow-wrap:anywhere;font-size:14px}.info-close{float:right;background:none;border:0;color:#eee;font-size:28px;cursor:pointer}
 .photo.selected{outline:3px solid #b6e3c2;outline-offset:-3px}
 .view-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}.photo{aspect-ratio:1;overflow:hidden;margin:0;background:#292d2a;border-radius:3px}.photo:focus-visible{outline:3px solid #9fc7af;outline-offset:-3px}.photo img{display:block;width:100%;height:100%;object-fit:cover}.photo-menu{position:fixed;z-index:1000;min-width:185px;padding:5px;background:#262a27;border:1px solid #525c54;border-radius:9px;box-shadow:0 12px 35px #0009}.photo-menu button{display:block;width:100%;padding:10px 12px;border:0;border-radius:5px;text-align:left;background:transparent;color:#f0f2ef;cursor:pointer;font:inherit;font-size:13px}.photo-menu button:hover,.photo-menu button:focus-visible{background:#405447;outline:none}.preview-overlay{position:fixed;inset:0;z-index:999;background:#000e;display:flex;align-items:center;justify-content:center;padding:60px}.preview-overlay img{max-width:100%;max-height:100%;object-fit:contain}.preview-close{position:absolute;right:24px;top:18px;color:white;background:#333;border:0;border-radius:50%;width:40px;height:40px;font-size:26px;cursor:pointer}.preview-name{position:absolute;bottom:18px;color:white}.photo-message{position:fixed;bottom:20px;right:20px;z-index:1001;background:#303a32;color:white;padding:12px 16px;border-radius:8px}.photo-message button{border:0;background:none;color:white;cursor:pointer;font-size:18px}@media(min-width:1500px){.view-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}@media(max-width:600px){.view-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}}
