@@ -1,6 +1,31 @@
 mod search;
+mod catalog;
+mod detector;
+mod indexer;
+mod scene;
 use tauri_plugin_opener::OpenerExt;
 use tauri::Manager;
+
+fn model_session(env: &ort::environment::Environment, path: &std::path::Path, mode: &str) -> Result<ort::session::Session, String> {
+    let mut builder = ort::session::Session::builder(env).map_err(|e| e.to_string())?.with_intra_threads(2).map_err(|e| e.to_string())?;
+    if mode == "cpu" { return builder.commit_from_file(path).map_err(|e| e.to_string()); }
+    #[cfg(target_os = "macos")]
+    let provider = ort::ep::CoreML::default().with_compute_units(if mode == "gpu" { ort::ep::coreml::ComputeUnits::CPUAndGPU } else { ort::ep::coreml::ComputeUnits::All }).build();
+    #[cfg(target_os = "windows")]
+    let provider = ort::ep::DirectML::default().build();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let provider = if mode == "gpu" { provider.error_on_failure() } else { provider };
+        return builder.with_execution_providers([provider]).map_err(|e| e.to_string())?.commit_from_file(path).map_err(|e| e.to_string());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    { if mode == "gpu" { return Err("GPU acceleration is unavailable on this platform".into()); } builder.commit_from_file(path).map_err(|e| e.to_string()) }
+}
+
+fn ort_environment() -> Result<&'static ort::environment::Environment, String> {
+    static ENVIRONMENT: std::sync::OnceLock<Result<ort::environment::Environment, String>> = std::sync::OnceLock::new();
+    ENVIRONMENT.get_or_init(|| ort::init().build().map_err(|e| e.to_string())).as_ref().map_err(Clone::clone)
+}
 
 #[tauri::command]
 fn open_full_disk_access_settings() -> Result<(), String> {
@@ -143,9 +168,10 @@ fn validate_folder(path: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| { app.manage(catalog::Catalog::open(app.handle())?); app.manage(indexer::Indexer::new(app.handle().clone())); app.manage(scene::SceneWorker::new(app.handle().clone())); Ok(()) })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![search::search, search::scan_photos, search::browse_folder, validate_folder, open_folder, reveal_photo, photo_info, copy_photo, trash_photos, open_system_trash, list_trashed_photos, open_full_disk_access_settings])
+        .invoke_handler(tauri::generate_handler![search::search, search::scan_photos, search::browse_folder, catalog::cached_photos, catalog::indexing_counts, indexer::configure_indexer, indexer::reindex_photos, indexer::retry_indexing, indexer::failed_indexing, indexer::indexed_tags, scene::configure_scenes, scene::scene_scores, scene::scene_counts, scene::failed_scenes, scene::reset_scenes, scene::custom_scenes, scene::save_custom_scenes, validate_folder, open_folder, reveal_photo, photo_info, copy_photo, trash_photos, open_system_trash, list_trashed_photos, open_full_disk_access_settings])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

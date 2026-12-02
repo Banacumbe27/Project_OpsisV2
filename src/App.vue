@@ -1,9 +1,14 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
+import { listen } from '@tauri-apps/api/event'
 import ViewGrid from './ViewGrid.vue'
 import PhotoToolbar from './PhotoToolbar.vue'
+import AiIndexSettings from './AiIndexSettings.vue'
+import SearchSuggestions from './SearchSuggestions.vue'
+import { searchScore } from './fuzzySearch'
+import { foldersForModel } from './aiFolderSettings'
 
 const settingsOpen = ref(false)
 const settingsSection = ref('Library')
@@ -33,6 +38,76 @@ const query = ref('')
 const files = ref([])
 const loading = ref(false)
 const error = ref('')
+function loadAiPreferences() {
+  try { const saved = JSON.parse(localStorage.getItem('opsis-ai-indexing') || '{}'); return { device: ['auto','cpu','gpu'].includes(saved.device) ? saved.device : 'cpu', scope: saved.scope === 'selected' ? 'selected' : 'all', folders: Array.isArray(saved.folders) ? saved.folders.filter(path => typeof path === 'string') : [], folderModels: saved.folderModels && typeof saved.folderModels === 'object' && !Array.isArray(saved.folderModels) ? saved.folderModels : {}, objectPaused: typeof saved.objectPaused === 'boolean' ? saved.objectPaused : saved.paused === true, scenePaused: typeof saved.scenePaused === 'boolean' ? saved.scenePaused : saved.paused === true, objectEnabled: true, sceneEnabled: true, topK: Number.isInteger(saved.topK) && saved.topK >= 1 && saved.topK <= 46 ? saved.topK : 3, threshold: typeof saved.threshold === 'number' && saved.threshold >= -1 && saved.threshold <= 1 ? saved.threshold : null } }
+  catch { return { device: 'cpu', scope: 'all', folders: [], folderModels: {}, objectPaused: false, scenePaused: false, objectEnabled: true, sceneEnabled: true, topK: 3, threshold: null } }
+}
+const aiPreferences = ref(loadAiPreferences())
+const aiWorker = ref({ running: false, error: null })
+const aiRevision = ref(0)
+const photoTags = ref({})
+const sceneTags = ref({})
+const sceneWorker = ref({ running: false, error: null })
+const objectFolders = computed(() => foldersForModel(folders.value, aiPreferences.value, 'object'))
+const sceneFolders = computed(() => foldersForModel(folders.value, aiPreferences.value, 'scene'))
+watch(aiPreferences, value => localStorage.setItem('opsis-ai-indexing', JSON.stringify(value)), { deep: true })
+async function configureObject() {
+  try { await invoke('configure_indexer', { folders: objectFolders.value, device: aiPreferences.value.device, paused: aiPreferences.value.objectPaused || !aiPreferences.value.objectEnabled }) }
+  catch (e) { aiWorker.value = { running: false, error: String(e) } }
+}
+async function configureScene() {
+  try { await invoke('configure_scenes', { folders: sceneFolders.value, device: aiPreferences.value.device, enabled: aiPreferences.value.sceneEnabled && !aiPreferences.value.scenePaused }) }
+  catch (e) { sceneWorker.value = { running: false, error: String(e) } }
+}
+async function configureIndexer() { await Promise.all([configureObject(), configureScene()]) }
+watch(() => [JSON.stringify(objectFolders.value), aiPreferences.value.objectPaused, aiPreferences.value.objectEnabled, aiPreferences.value.device, loading.value], configureObject)
+watch(() => [JSON.stringify(sceneFolders.value), aiPreferences.value.scenePaused, aiPreferences.value.sceneEnabled, aiPreferences.value.device, loading.value], configureScene)
+async function customScenesChanged() {
+  aiRevision.value++
+  await refreshTags()
+  await configureIndexer()
+}
+async function resetSceneIndex(failedOnly) {
+  try { await invoke('reset_scenes', { folders: sceneFolders.value, failedOnly }); await configureIndexer(); aiRevision.value++ }
+  catch (e) { sceneWorker.value = { running: false, error: String(e) } }
+}
+async function indexAction(action) {
+  try { await invoke(action, { folders: objectFolders.value }) }
+  catch (e) { aiWorker.value = { running: false, error: String(e) } }
+}
+async function refreshTags() { try { const [objects, scenes] = await Promise.all([invoke('indexed_tags'), invoke('scene_scores')]); photoTags.value = objects; sceneTags.value = scenes } catch (e) { console.error('Could not load photo tags:', e) } }
+let stopIndexEvents
+let stopSceneEvents
+let refreshTimer
+onMounted(async () => {
+  try {
+    stopIndexEvents = await listen('index-progress', event => {
+      aiWorker.value = event.payload
+      if (!refreshTimer) refreshTimer = setTimeout(async () => { refreshTimer = null; aiRevision.value++; await refreshTags() }, 500)
+    })
+    stopSceneEvents = await listen('scene-progress', event => {
+      sceneWorker.value = event.payload
+      if (!refreshTimer) refreshTimer = setTimeout(async () => { refreshTimer = null; aiRevision.value++; await refreshTags() }, 500)
+    })
+    await refreshTags()
+    await configureIndexer()
+  } catch (e) { aiWorker.value = { running: false, error: String(e) } }
+})
+onBeforeUnmount(() => { stopIndexEvents?.(); stopSceneEvents?.(); clearTimeout(refreshTimer) })
+const sceneParents = { forest: 'nature', mountains: 'nature', sea: 'nature', beach: 'nature', desert: 'nature', city: 'urban', buildings: 'urban' }
+function activeScenes(photo) {
+  return (sceneTags.value[photo.path] || []).slice(0, aiPreferences.value.topK).filter(([, score]) => aiPreferences.value.threshold == null || score >= aiPreferences.value.threshold)
+}
+function sceneScore(photo, term) {
+  const scores = activeScenes(photo).filter(([label]) => label === term || sceneParents[label] === term).map(([, score]) => score)
+  return scores.length ? Math.max(...scores) : null
+}
+function photoSearchScore(photo) {
+  const scenes = activeScenes(photo).flatMap(([label]) => [label, sceneParents[label]].filter(Boolean))
+  return searchScore(query.value, [photo.name, ...(photoTags.value[photo.path] || []), ...scenes])
+}
+function matchesPhoto(photo) { return Number.isFinite(photoSearchScore(photo)) }
+
 const view = ref('photos')
 const trashPhotos = ref([])
 const trashLoading = ref(false)
@@ -53,7 +128,11 @@ watch(libraryDisplay, value => localStorage.setItem('opsis-library-display', JSO
 watch(folderDisplay, value => localStorage.setItem('opsis-folder-display', JSON.stringify(value)), { deep: true })
 function sortPhotos(items, settings) {
   const direction = settings.direction === 'asc' ? 1 : -1
+  const sceneQuery = query.value.trim().toLowerCase()
+  const relevance = new Map(sceneQuery ? items.map(photo => [photo.path, photoSearchScore(photo)]) : [])
   return [...items].sort((a, b) => {
+    if (sceneQuery) { const difference = relevance.get(a.path) - relevance.get(b.path); if (Number.isFinite(difference) && difference !== 0) return difference }
+    if (sceneQuery && !sceneQuery.includes(' ')) { const as = sceneScore(a, sceneQuery), bs = sceneScore(b, sceneQuery); if (as != null || bs != null) { if (as == null) return 1; if (bs == null) return -1; if (as !== bs) return bs - as } }
     let comparison = 0
     if (settings.sort === 'modified' || settings.sort === 'size') {
       const aValue = a[settings.sort], bValue = b[settings.sort]
@@ -67,7 +146,7 @@ function sortPhotos(items, settings) {
 let browseId = 0
 const sortedFolders = computed(() => [...folderContents.value.folders].sort((a, b) => a.name.localeCompare(b.name)))
 const folderPhotos = computed(() => {
-  const items = sortPhotos(folderContents.value.photos.filter(photo => photo.name.toLowerCase().includes(query.value.trim().toLowerCase())), folderDisplay.value)
+  const items = sortPhotos(folderContents.value.photos.filter(matchesPhoto), folderDisplay.value)
   return items.map(photo => ({ ...photo, url: convertFileSrc(photo.path) }))
 })
 function showFolders() { view.value = 'folders'; trail.value = [] }
@@ -106,26 +185,34 @@ async function openTrashSettings() {
 const filteredTrash = computed(() => sortPhotos(trashPhotos.value.filter(photo => photo.name.toLowerCase().includes(query.value.trim().toLowerCase())), libraryDisplay.value).map(photo => ({ ...photo, url: convertFileSrc(photo.path) })))
 
 const photos = computed(() => files.value.map(photo => ({ ...photo, url: convertFileSrc(photo.path) })))
-const filteredPhotos = computed(() => sortPhotos(photos.value.filter(photo => photo.name.toLowerCase().includes(query.value.trim().toLowerCase())), libraryDisplay.value))
+const filteredPhotos = computed(() => sortPhotos(photos.value.filter(matchesPhoto), libraryDisplay.value))
 
 async function loadPhotos() {
   const scanId = ++latestScan
   loading.value = true
   error.value = ''
-  files.value = []
-  const seen = new Set()
   try {
     const sources = folders.value.filter(folder => folder.enabled && folder.path.trim() && !folder.error)
+    const catalogFolders = sources.map(folder => ({ path: folder.path, recursive: folder.recursive !== false }))
+    const cached = await invoke('cached_photos', { folders: catalogFolders })
+    if (scanId !== latestScan) return
+    files.value = cached
+    const positions = new Map(files.value.map((photo, index) => [photo.path, index]))
     const results = await Promise.allSettled(sources.map(folder => {
       const onBatch = new Channel()
       onBatch.onmessage = batch => {
         if (scanId !== latestScan) return
-        const fresh = batch.filter(photo => { if (seen.has(photo.path)) return false; seen.add(photo.path); return true })
-        if (fresh.length) files.value.push(...fresh)
+        for (const photo of batch) {
+          if (positions.has(photo.path)) files.value[positions.get(photo.path)] = photo
+          else { positions.set(photo.path, files.value.length); files.value.push(photo) }
+        }
       }
       return invoke('scan_photos', { path: folder.path, recursive: folder.recursive !== false, onBatch })
     }))
     if (scanId !== latestScan) return
+    const refreshed = await invoke('cached_photos', { folders: catalogFolders })
+    if (scanId !== latestScan) return
+    files.value = refreshed
     const skipped = results.reduce((count, result) => count + (result.status === 'fulfilled' ? result.value : 1), 0)
     if (skipped) error.value = `Some folders could not be accessed (${skipped} skipped).`
   } catch (e) {
@@ -139,11 +226,11 @@ watch(() => JSON.stringify(folders.value.filter(folder => folder.enabled && fold
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :class="{ 'settings-open': settingsOpen }">
     <div v-if="settingsOpen" class="settings-overlay" @click.self="settingsOpen = false" @keydown.esc="settingsOpen = false">
       <section class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-        <aside class="settings-sidebar"><h2 id="settings-title">Settings</h2><button v-for="section in ['Library', 'Appearance', 'About']" :key="section" type="button" :class="['settings-nav', { selected: settingsSection === section }]" @click="settingsSection = section">{{ section }}</button></aside>
-        <div class="settings-content"><button class="settings-close" type="button" aria-label="Close settings" @click="settingsOpen = false">×</button><h2>{{ settingsSection }}</h2><div v-if="settingsSection === 'Library'" class="folder-box"><div class="folder-title">Selected folders</div><div class="folder-list"><div v-for="(folder, i) in folders" :key="i" :class="['folder-row', { chosen: selected.includes(i), invalid: folder.error, disabled: !folder.enabled }]" @click="selectFolder(i, $event)"><input v-if="editing === i" v-model="folder.path" class="folder-input" aria-label="Folder path" @click.stop @blur="finishEdit(folder)" @keydown.enter="finishEdit(folder)" @keydown.esc="finishEdit(folder)"><span v-else class="folder-path" :title="folder.path" @dblclick.stop="editing = i">{{ folder.path || 'Double-click to enter a folder path' }}</span><button type="button" class="visibility-button" :aria-label="folder.enabled ? 'Disable folder' : 'Enable folder'" :title="folder.enabled ? 'Disable folder' : 'Enable folder'" @click.stop="folder.enabled = !folder.enabled; saveFolders()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path v-if="!folder.enabled" d="M4 4l16 16"/></svg></button><span v-if="folder.error" class="folder-error" :title="folder.error" :aria-label="folder.error" tabindex="0">!</span><label class="recursive" @click.stop><input v-model="folder.recursive" type="checkbox" @change="saveFolders"> Recursive</label><button type="button" class="browse" @click.stop="browse(folder)">Browse</button></div><p v-if="!folders.length" class="folder-placeholder">No folders added yet.</p></div><div class="folder-actions"><button type="button" aria-label="Add folder" @click="addFolder">+</button><button type="button" aria-label="Remove selected folders" :disabled="!selected.length" @click="removeFolders">−</button></div></div><p v-else-if="settingsSection === 'Appearance'">Customize the look of your gallery here.</p><p v-else>Opsis photo gallery.</p></div>
+        <aside class="settings-sidebar"><h2 id="settings-title">Settings</h2><button v-for="section in ['Library', 'Artificial Intelligence', 'Appearance', 'About']" :key="section" type="button" :class="['settings-nav', { selected: settingsSection === section }]" @click="settingsSection = section">{{ section }}</button></aside>
+        <div class="settings-content"><header class="settings-content-header"><h2>{{ settingsSection }}</h2><button class="settings-close" type="button" aria-label="Close settings" @click="settingsOpen = false">×</button></header><template v-if="settingsSection === 'Library'"><div class="folder-box"><div class="folder-title">Selected folders</div><div class="folder-list"><div v-for="(folder, i) in folders" :key="i" :class="['folder-row', { chosen: selected.includes(i), invalid: folder.error, disabled: !folder.enabled }]" @click="folder.enabled && selectFolder(i, $event)"><input v-if="editing === i" v-model="folder.path" class="folder-input" aria-label="Folder path" @click.stop @blur="finishEdit(folder)" @keydown.enter="finishEdit(folder)" @keydown.esc="finishEdit(folder)"><span v-else class="folder-path" :title="folder.path" @dblclick.stop="folder.enabled && (editing = i)">{{ folder.path || 'Double-click to enter a folder path' }}</span><button type="button" class="visibility-button" :aria-label="folder.enabled ? 'Disable folder' : 'Enable folder'" :title="folder.enabled ? 'Disable folder' : 'Enable folder'" @click.stop="folder.enabled = !folder.enabled; saveFolders()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path v-if="!folder.enabled" d="M4 4l16 16"/></svg></button><span v-if="folder.error" class="folder-error" :title="folder.error" :aria-label="folder.error" tabindex="0">!</span><button type="button" role="switch" :aria-checked="folder.recursive" :class="['recursive-toggle', { enabled: folder.recursive }]" :disabled="!folder.enabled" @click.stop="folder.recursive = !folder.recursive; saveFolders()">Recursive</button><button type="button" class="browse" :disabled="!folder.enabled" @click.stop="browse(folder)">Browse</button></div><p v-if="!folders.length" class="folder-placeholder">No folders added yet.</p></div><div class="folder-actions"><button type="button" aria-label="Add folder" @click="addFolder">+</button><button type="button" aria-label="Remove selected folders" :disabled="!selected.length" @click="removeFolders">−</button></div></div></template><AiIndexSettings v-else-if="settingsSection === 'Artificial Intelligence'" :folders="folders" :scanning="loading" :preferences="aiPreferences" :worker="aiWorker" :scene-worker="sceneWorker" :revision="aiRevision" @reset-scenes="resetSceneIndex" @custom-scenes-changed="customScenesChanged" @toggle-object-pause="aiPreferences.objectPaused = !aiPreferences.objectPaused" @toggle-scene-pause="aiPreferences.scenePaused = !aiPreferences.scenePaused" @reindex="indexAction('reindex_photos')" @retry="indexAction('retry_indexing')" @open-library="settingsSection = 'Library'" /><p v-else-if="settingsSection === 'Appearance'">Customize the look of your gallery here.</p><p v-else>Opsis photo gallery.</p></div>
       </section>
     </div>
     <aside class="sidebar">
@@ -161,10 +248,7 @@ watch(() => JSON.stringify(folders.value.filter(folder => folder.enabled && fold
     <main class="main-content">
       <header class="topbar">
         <h1 class="topbar-title">{{ view === 'folders' ? 'Folders' : view === 'trash' ? 'Trash' : 'Library' }}<span>.</span></h1>
-        <label class="search-box">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.2 4.2" stroke-linecap="round"/></svg>
-          <input v-model="query" type="search" placeholder="Search" aria-label="Search photos by name">
-        </label>
+        <SearchSuggestions v-model="query" :objects="photoTags" :scenes="sceneTags" :photos="view === 'folders' && trail.length ? folderContents.photos : view === 'trash' ? [] : files" :top-k="aiPreferences.topK" :threshold="aiPreferences.threshold" />
       </header>
       <section v-if="view === 'photos'" class="library">
         <div class="section-heading"><div><span class="section-title">All photos</span><span class="photo-count">{{ filteredPhotos.length }}</span></div><PhotoToolbar :settings="libraryDisplay" @change="libraryDisplay = $event" /></div>
@@ -201,11 +285,11 @@ watch(() => JSON.stringify(folders.value.filter(folder => folder.enabled && fold
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
 .scan-status{display:flex;align-items:center;gap:10px;color:#aeb5af;font-size:13px}.spinner{width:16px;height:16px;border:2px solid #465047;border-top-color:#b5d2bf;border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation-duration:2s}}
 .folder-heading,.folder-tools{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}.folder-heading{margin-bottom:30px}.folder-breadcrumb{display:flex;gap:10px;align-items:center;flex-wrap:wrap;color:#909990;margin-bottom:30px}.folder-breadcrumb button{border:0;background:none;color:#bad9c3;cursor:pointer;font:inherit;padding:0}.folder-tools{justify-content:flex-start;margin-bottom:24px;color:#c5ccc6;font-size:13px}.folder-tools select{background:#262b28;color:#eee;border:1px solid #555;border-radius:5px;padding:7px}.folder-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;margin-bottom:30px}.folder-card{display:flex;flex-direction:column;align-items:flex-start;gap:8px;text-align:left;background:#252925;color:#e7eae7;border:1px solid #393f39;border-radius:8px;padding:16px;cursor:pointer;min-width:0}.folder-card:hover{background:#303b32}.folder-card span{font-size:25px}.folder-card strong,.folder-card small{max-width:100%;overflow:hidden;text-overflow:ellipsis}.folder-card small{color:#a7b3a9;white-space:nowrap}
-.folder-row.disabled .folder-path,.folder-row.disabled .folder-input,.folder-row.disabled .recursive,.folder-row.disabled .browse{opacity:.4}.visibility-button{display:grid;place-items:center;border:0;background:transparent;color:#bfc9c1;cursor:pointer;padding:4px;flex:none}.visibility-button svg{width:18px;height:18px}.folder-box{border:1px solid #464a47;border-radius:9px;overflow:hidden}.folder-title{padding:12px 14px;font-size:13px;font-weight:700;background:#292c29}.folder-list{height:200px;overflow:auto;background:#202220}.folder-row{display:flex;align-items:center;gap:8px;min-height:42px;padding:5px 9px;background:#222522;font-size:12px}.folder-row:nth-child(even){background:#2b2e2b}.folder-row.invalid{background:#503039}.folder-row.chosen{outline:1px solid #9bbba4;outline-offset:-1px;background:#3a5142}.folder-row.invalid.chosen{background:#664047}.folder-path,.folder-input{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.folder-path{cursor:default}.folder-input{color:#eee;background:#161816;border:1px solid #87ad94;border-radius:3px;padding:5px}.folder-error{color:#ffb6bd;border:1px solid #e3939a;border-radius:50%;width:17px;height:17px;text-align:center;flex:none}.recursive{display:flex;align-items:center;gap:3px;color:#c3c6c3;white-space:nowrap}.recursive input{accent-color:#9fc7af}.browse,.folder-actions button{border:1px solid #555b56;background:#343834;color:#eee;border-radius:4px;cursor:pointer;padding:5px 8px;font-size:12px}.folder-placeholder{padding:15px;margin:0}.folder-actions{display:flex;justify-content:flex-end;gap:5px;padding:7px;background:#191b19}.folder-actions button{font-size:18px;width:32px;line-height:20px;padding:1px}.folder-actions button:disabled{opacity:.4;cursor:default}.settings-content{min-width:0}
+.folder-row.disabled .folder-path,.folder-row.disabled .folder-input,.folder-row.disabled .recursive-toggle,.folder-row.disabled .browse{opacity:.4}.folder-row.disabled .folder-path{pointer-events:none}.folder-row.disabled .folder-error{pointer-events:none}.folder-row.disabled .recursive-toggle:disabled,.folder-row.disabled .browse:disabled{cursor:not-allowed}.visibility-button{display:grid;place-items:center;border:0;background:transparent;color:#bfc9c1;cursor:pointer;padding:4px;flex:none}.visibility-button svg{width:18px;height:18px}.folder-box{border:1px solid #464a47;border-radius:9px;overflow:hidden}.folder-title{padding:12px 14px;font-size:13px;font-weight:700;background:#292c29}.folder-list{height:200px;overflow:auto;background:#202220}.folder-row{display:flex;align-items:center;gap:8px;min-height:42px;padding:5px 9px;background:#222522;font-size:12px}.folder-row:nth-child(even){background:#2b2e2b}.folder-row.invalid{background:#503039}.folder-row.chosen{outline:1px solid #9bbba4;outline-offset:-1px;background:#3a5142}.folder-row.invalid.chosen{background:#664047}.folder-path,.folder-input{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.folder-path{cursor:default}.folder-input{color:#eee;background:#161816;border:1px solid #87ad94;border-radius:3px;padding:5px}.folder-error{color:#ffb6bd;border:1px solid #e3939a;border-radius:50%;width:17px;height:17px;text-align:center;flex:none}.recursive-toggle{display:flex;align-items:center;gap:8px;padding:7px 10px;border:1px solid #505650;border-radius:6px;background:#292d29;color:#c3c6c3;white-space:nowrap;cursor:pointer;font:inherit;font-size:13px;font-weight:600}.recursive-toggle.enabled{border-color:#72927c;background:#344139;color:#b8d7c2}.recursive-toggle:not(.enabled){border-color:#84545a;background:#452f32;color:#e4a9ae}.browse,.folder-actions button{border:1px solid #555b56;background:#343834;color:#eee;border-radius:4px;cursor:pointer;padding:5px 8px;font-size:12px}.folder-placeholder{padding:15px;margin:0}.folder-actions{display:flex;justify-content:flex-end;gap:5px;padding:7px;background:#191b19}.folder-actions button{font-size:18px;width:32px;line-height:20px;padding:1px}.folder-actions button:disabled{opacity:.4;cursor:default}.settings-content{min-width:0}
 
 .empty-link{border:0;padding:0;background:none;color:#a8cfb6;font:inherit;cursor:pointer;text-decoration:underline;text-underline-offset:3px}.empty-link:hover{color:#d2ecda}
-.settings-overlay{position:fixed;inset:0;z-index:10;display:grid;place-items:center;background:rgba(0,0,0,.65);padding:24px}.settings-dialog{width:min(720px,100%);min-height:430px;display:flex;background:#1d1e1d;border:1px solid #393d3a;border-radius:14px;box-shadow:0 20px 80px #0009;overflow:hidden}.settings-sidebar{width:200px;flex:none;background:#161716;padding:28px 14px}.settings-sidebar h2{font-size:18px;margin:0 12px 28px}.settings-nav{display:block;width:100%;text-align:left;border:0;border-radius:7px;padding:12px;color:#b9bdb9;background:transparent;cursor:pointer;font:inherit;font-size:14px}.settings-nav:hover,.settings-nav.selected{background:#303732;color:#c2dfcb}.settings-content{position:relative;flex:1;padding:54px 36px}.settings-content h2{font-size:25px;margin:0 0 16px}.settings-content p{font-size:14px;color:#929692}.settings-close{position:absolute;top:18px;right:20px;width:34px;height:34px;border:0;border-radius:50%;background:#303330;color:#ddd;font-size:24px;line-height:1;cursor:pointer}.settings-close:hover{background:#444a45}
+.settings-overlay{position:fixed;inset:0;z-index:10;display:grid;place-items:center;background:rgba(0,0,0,.65);padding:24px}.settings-dialog{width:min(720px,100%);min-height:430px;display:flex;background:#1d1e1d;border:1px solid #393d3a;border-radius:14px;box-shadow:0 20px 80px #0009;overflow:hidden}.settings-sidebar{width:200px;flex:none;background:#161716;padding:28px 14px}.settings-sidebar h2{font-size:18px;margin:0 12px 28px}.settings-nav{display:block;width:100%;text-align:left;border:0;border-radius:7px;padding:12px;color:#b9bdb9;background:transparent;cursor:pointer;font:inherit;font-size:14px}.settings-nav:hover,.settings-nav.selected{background:#303732;color:#c2dfcb}.settings-content{position:relative;flex:1;padding:0 36px;overflow-y:auto}.settings-content-header{position:sticky;top:0;z-index:3;display:flex;align-items:center;justify-content:flex-start;height:76px;min-height:76px;margin:0 -36px 20px;padding:0 36px;background:#1d1e1d;border-bottom:1px solid #333734}.settings-content-header h2{font-size:25px;margin:0;position:static;transform:none;white-space:nowrap}.settings-content h2{font-size:25px;margin:0 0 16px}.settings-content .settings-content-header h2{margin:0;line-height:1.2}.settings-content p{font-size:14px;color:#929692}.settings-close{position:absolute;right:36px;flex:none;width:34px;height:34px;border:0;border-radius:50%;background:#303330;color:#ddd;font-size:24px;line-height:1;cursor:pointer}.settings-close:hover{background:#444a45}
 
-:root{font-family:'DM Sans',sans-serif;color:#f1f1ef;background:#171717;font-synthesis:none}*{box-sizing:border-box}body{margin:0}button,input{font:inherit}.app-shell{min-height:100vh;display:flex}.sidebar{width:230px;flex:none;background:#101010;border-right:1px solid #2a2a2a;padding:34px 18px 24px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}.brand{font-family:Manrope,sans-serif;font-weight:800;font-size:25px;letter-spacing:-1.7px;display:flex;align-items:center;padding:0 12px;margin-bottom:72px}.brand-mark{font-size:25px;color:#90b4a0;margin-right:10px;letter-spacing:0}.brand-dot,h1 span{color:#9fc7af}.sidebar-label,.eyebrow,.section-meta,.sidebar-footer,.gallery-footer{font-size:10px;font-weight:700;letter-spacing:.15em;color:#747773}.sidebar-label{padding:0 12px;margin-bottom:16px}.side-nav{display:flex;flex-direction:column;gap:5px}.nav-item{width:100%;border:0;background:transparent;color:#c4c7c4;text-align:left;cursor:pointer;height:46px;display:flex;align-items:center;gap:13px;padding:0 13px;border-radius:8px;font-size:14px;font-weight:600}.nav-item svg{width:19px;height:19px}.nav-item.active{background:#262b28;color:#b5d2bf}.settings-item{margin-top:auto}.sidebar-note{margin:35px 12px;color:#777b77;font-size:13px;line-height:1.7}.sidebar-footer{margin-top:auto;padding:0 12px;font-size:9px;letter-spacing:.1em;white-space:nowrap}.status-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#8eaf99;margin-right:7px;vertical-align:middle}.main-content{min-width:0;flex:1}.topbar{height:88px;display:flex;align-items:center;justify-content:flex-end;padding:0 48px;border-bottom:1px solid #2b2b2b;gap:20px}.breadcrumb{font-size:11px;letter-spacing:.12em;color:#767a76;font-weight:700;white-space:nowrap}.breadcrumb-slash{color:#484b48;margin:0 13px}.breadcrumb strong{color:#d4d6d3;letter-spacing:0;font-size:13px}.topbar-title{font-family:Manrope,sans-serif;font-weight:800;font-size:30px;letter-spacing:-.04em;margin:0;color:#e5e8e5}.topbar-title span{color:#9fc7af}.search-box{margin-left:auto;width:300px;height:43px;border:1px solid #4b504d;background:#111;border-radius:24px;display:flex;align-items:center;gap:10px;padding:0 15px;color:#9a9e9b;transition:border-color .2s,box-shadow .2s}.search-box:focus-within{border-color:#72a9c9;box-shadow:0 0 0 3px #2c6383}.search-box svg{width:19px;height:19px;flex:none}.search-box input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:#eee;font-size:14px}.search-box input::placeholder{color:#929593}.search-hint{font-size:10px;color:#777;border:1px solid #414441;border-radius:4px;padding:2px 5px;white-space:nowrap}.library{padding:58px 48px 28px;max-width:1800px;margin:auto}.library-heading{display:flex;align-items:end;justify-content:space-between;gap:24px;margin-bottom:60px}.eyebrow{color:#91ad99;margin:0 0 17px}h1{font-family:Manrope,sans-serif;font-weight:600;font-size:clamp(42px,5vw,64px);letter-spacing:-.055em;line-height:1;margin:0}.subtitle{font-size:14px;color:#929692;margin:17px 0 0}.load-button{border:1px solid #535a54;background:transparent;color:#e7eae7;border-radius:7px;padding:11px 15px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}.load-button:hover{background:#292f2a}.load-button:disabled{opacity:.6;cursor:wait}.load-button span{font-size:17px;vertical-align:-1px;margin-right:5px}.section-heading{display:flex;justify-content:space-between;align-items:center;margin-bottom:17px}.section-title{font-size:14px;font-weight:700}.photo-count{font-size:11px;color:#a5aaa5;background:#303330;border-radius:20px;padding:3px 8px;margin-left:10px}.section-meta{font-size:9px}.notice{color:#d2b99a;font-size:13px}.empty{padding:60px 0;color:#999;text-align:center}.gallery-footer{display:flex;justify-content:space-between;margin-top:36px;font-size:9px;color:#656965}@media(max-width:700px){.sidebar{width:68px;padding:28px 10px}.brand{padding:0;justify-content:center;margin-bottom:60px}.brand-mark{margin:0}.brand>span:not(.brand-mark),.sidebar-label,.nav-item span,.sidebar-note,.sidebar-footer{display:none}.nav-item{justify-content:center;padding:0}.side-nav{flex:1}.topbar{height:72px;padding:0 20px}.breadcrumb{display:none}.topbar-title span{color:#9fc7af}.search-box{margin-left:auto;width:min(100%,300px)}.library{padding:42px 20px 24px}.library-heading{margin-bottom:42px}.subtitle{max-width:200px;line-height:1.5}.section-meta{display:none}}@media(max-width:420px){.library-heading{align-items:start;flex-direction:column}.load-button{margin-top:4px}}
-.trash-error-actions{display:flex;flex-wrap:wrap;gap:10px}.section-heading{gap:24px;flex-wrap:wrap;row-gap:16px}.section-heading>div:first-child{white-space:nowrap;flex-shrink:0}.photo-breadcrumb{margin:0;min-width:0}.photo-breadcrumb .photo-count{margin-left:2px}@media(max-width:850px){.section-heading{align-items:flex-start}.section-heading .photo-toolbar{margin-left:auto}}@media(max-width:600px){.section-heading{flex-direction:column}.section-heading .photo-toolbar{margin-left:0}}
+:root{font-family:'DM Sans',sans-serif;color:#f1f1ef;background:#171717;font-synthesis:none}*{box-sizing:border-box}body{margin:0}button,input{font:inherit}.app-shell{min-height:100vh;display:flex}.app-shell.settings-open{height:100vh;overflow:hidden}.app-shell.settings-open .main-content{overflow:hidden}.app-shell.settings-open .library{overflow-y:hidden}.sidebar{width:230px;flex:none;background:#101010;border-right:1px solid #2a2a2a;padding:34px 18px 24px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}.brand{font-family:Manrope,sans-serif;font-weight:800;font-size:25px;letter-spacing:-1.7px;display:flex;align-items:center;padding:0 12px;margin-bottom:72px}.brand-mark{font-size:25px;color:#90b4a0;margin-right:10px;letter-spacing:0}.brand-dot,h1 span{color:#9fc7af}.sidebar-label,.eyebrow,.section-meta,.sidebar-footer,.gallery-footer{font-size:10px;font-weight:700;letter-spacing:.15em;color:#747773}.sidebar-label{padding:0 12px;margin-bottom:16px}.side-nav{display:flex;flex-direction:column;gap:5px}.nav-item{width:100%;border:0;background:transparent;color:#c4c7c4;text-align:left;cursor:pointer;height:46px;display:flex;align-items:center;gap:13px;padding:0 13px;border-radius:8px;font-size:14px;font-weight:600}.nav-item svg{width:19px;height:19px}.nav-item.active{background:#262b28;color:#b5d2bf}.settings-item{margin-top:auto}.sidebar-note{margin:35px 12px;color:#777b77;font-size:13px;line-height:1.7}.sidebar-footer{margin-top:auto;padding:0 12px;font-size:9px;letter-spacing:.1em;white-space:nowrap}.status-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#8eaf99;margin-right:7px;vertical-align:middle}.main-content{min-width:0;flex:1}.topbar{position:sticky;top:0;z-index:5;background:#171717;height:88px;display:flex;align-items:center;justify-content:flex-end;padding:0 48px;border-bottom:1px solid #2b2b2b;gap:20px}.breadcrumb{font-size:11px;letter-spacing:.12em;color:#767a76;font-weight:700;white-space:nowrap}.breadcrumb-slash{color:#484b48;margin:0 13px}.breadcrumb strong{color:#d4d6d3;letter-spacing:0;font-size:13px}.topbar-title{font-family:Manrope,sans-serif;font-weight:800;font-size:30px;letter-spacing:-.04em;margin:0;color:#e5e8e5}.topbar-title span{color:#9fc7af}.search-box{margin-left:auto;width:300px;height:43px;border:1px solid #4b504d;background:#111;border-radius:24px;display:flex;align-items:center;gap:10px;padding:0 15px;color:#9a9e9b;transition:border-color .2s,box-shadow .2s}.search-box:focus-within{border-color:#72a9c9;box-shadow:0 0 0 3px #2c6383}.search-box svg{width:19px;height:19px;flex:none}.search-box input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:#eee;font-size:14px}.search-box input::placeholder{color:#929593}.search-hint{font-size:10px;color:#777;border:1px solid #414441;border-radius:4px;padding:2px 5px;white-space:nowrap}.library{padding:58px 48px 28px;max-width:1800px;margin:auto}.library-heading{display:flex;align-items:end;justify-content:space-between;gap:24px;margin-bottom:60px}.eyebrow{color:#91ad99;margin:0 0 17px}h1{font-family:Manrope,sans-serif;font-weight:600;font-size:clamp(42px,5vw,64px);letter-spacing:-.055em;line-height:1;margin:0}.subtitle{font-size:14px;color:#929692;margin:17px 0 0}.load-button{border:1px solid #535a54;background:transparent;color:#e7eae7;border-radius:7px;padding:11px 15px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}.load-button:hover{background:#292f2a}.load-button:disabled{opacity:.6;cursor:wait}.load-button span{font-size:17px;vertical-align:-1px;margin-right:5px}.section-heading{display:flex;justify-content:space-between;align-items:center;margin-bottom:17px}.section-title{font-size:14px;font-weight:700}.photo-count{font-size:11px;color:#a5aaa5;background:#303330;border-radius:20px;padding:3px 8px;margin-left:10px}.section-meta{font-size:9px}.notice{color:#d2b99a;font-size:13px}.empty{padding:60px 0;color:#999;text-align:center}.gallery-footer{display:flex;justify-content:space-between;margin-top:36px;font-size:9px;color:#656965}@media(max-width:700px){.sidebar{width:68px;padding:28px 10px}.brand{padding:0;justify-content:center;margin-bottom:60px}.brand-mark{margin:0}.brand>span:not(.brand-mark),.sidebar-label,.nav-item span,.sidebar-note,.sidebar-footer{display:none}.nav-item{justify-content:center;padding:0}.side-nav{flex:1}.topbar{height:72px;padding:0 20px}.breadcrumb{display:none}.topbar-title span{color:#9fc7af}.search-box{margin-left:auto;width:min(100%,300px)}.library{padding:42px 20px 24px}.library-heading{margin-bottom:42px}.subtitle{max-width:200px;line-height:1.5}.section-meta{display:none}}@media(max-width:420px){.library-heading{align-items:start;flex-direction:column}.load-button{margin-top:4px}}
+.settings-dialog{max-height:calc(100vh - 48px)}.settings-content{overflow-y:auto}.trash-error-actions{display:flex;flex-wrap:wrap;gap:10px}.section-heading{gap:24px;flex-wrap:wrap;row-gap:16px}.section-heading>div:first-child{white-space:nowrap;flex-shrink:0}.photo-breadcrumb{margin:0;min-width:0}.photo-breadcrumb .photo-count{margin-left:2px}@media(max-width:850px){.section-heading{align-items:flex-start}.section-heading .photo-toolbar{margin-left:auto}}@media(max-width:600px){.section-heading{flex-direction:column}.section-heading .photo-toolbar{margin-left:0}}
 </style>

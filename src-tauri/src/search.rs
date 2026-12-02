@@ -8,8 +8,8 @@ pub struct SearchResult {
     skipped: Vec<String>,
 }
 
-#[derive(serde::Serialize)]
-pub struct FolderItem { path: String, name: String, modified: Option<u64>, size: Option<u64> }
+#[derive(Clone, serde::Serialize)]
+pub struct FolderItem { pub path: String, pub name: String, pub modified: Option<u64>, pub size: Option<u64> }
 
 fn folder_item(entry: &walkdir::DirEntry) -> FolderItem {
     let metadata = entry.metadata().ok();
@@ -90,11 +90,13 @@ pub async fn search(folders: Vec<String>, filetypes: Vec<String>, recursive: Opt
 #[tauri::command]
 pub async fn scan_photos(app: tauri::AppHandle, path: String, recursive: bool, on_batch: tauri::ipc::Channel<Vec<FolderItem>>) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let generation = app.state::<crate::catalog::Catalog>().begin_scan(&path)?;
         std::fs::read_dir(&path).map_err(|e| e.to_string())?;
         app.asset_protocol_scope().allow_directory(&path, recursive).map_err(|e| e.to_string())?;
-        let mut walk = WalkDir::new(path).follow_links(false);
+        let mut walk = WalkDir::new(&path).follow_links(false);
         if !recursive { walk = walk.max_depth(1); }
         let mut batch = Vec::with_capacity(64);
+        let mut found = Vec::new();
         let mut skipped = 0;
         for entry in walk {
             let entry = match entry {
@@ -103,11 +105,14 @@ pub async fn scan_photos(app: tauri::AppHandle, path: String, recursive: bool, o
                 Err(e) => return Err(e.to_string()),
             };
             if entry.file_type().is_file() && entry.path().extension().and_then(|s| s.to_str()).is_some_and(|s| ["jpg", "jpeg", "png", "webp"].contains(&s.to_ascii_lowercase().as_str())) {
-                batch.push(folder_item(&entry));
+                let photo = folder_item(&entry);
+                found.push(photo.clone());
+                batch.push(photo);
                 if batch.len() >= 64 { on_batch.send(std::mem::take(&mut batch)).map_err(|e| e.to_string())?; }
             }
         }
         if !batch.is_empty() { on_batch.send(batch).map_err(|e| e.to_string())?; }
+        app.state::<crate::catalog::Catalog>().save_scan(&path, generation, &found, skipped == 0)?;
         Ok(skipped)
     }).await.map_err(|e| e.to_string())?
 }
