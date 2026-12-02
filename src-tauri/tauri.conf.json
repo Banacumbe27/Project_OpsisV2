@@ -34,7 +34,7 @@
   },
   "bundle": {
     "active": true,
-    "resources": ["models/yolo11n_object365.onnx", "models/tinyclip.onnx"],
+    "resources": ["models/*"],
     "targets": "all",
     "icon": [
       "icons/32x32.png",
