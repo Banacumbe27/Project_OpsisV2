@@ -50,7 +50,7 @@ function loadAiPreferences() {
 const aiPreferences = ref(loadAiPreferences())
 const modelStatus = ref({ object: false, scene: false, text: false })
 async function refreshModelStatus() { try { modelStatus.value = await invoke('model_status') } catch (e) { console.error('Could not check models:', e) } }
-async function modelChanged() { await refreshModelStatus(); await configureIndexer() }
+async function modelChanged(status) { if (status) modelStatus.value = status; else await refreshModelStatus(); await configureIndexer() }
 const aiWorker = ref({ running: false, error: null })
 const aiRevision = ref(0)
 const photoTags = ref({})

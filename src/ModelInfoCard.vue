@@ -1,10 +1,10 @@
 <script setup>
-defineProps({ name: { type: String, required: true }, parameters: { type: String, required: true }, size: { type: String, required: true }, installed: Boolean, busy: Boolean, progress: { type: Number, default: 0 } })
+defineProps({ name: { type: String, required: true }, parameters: { type: String, required: true }, size: { type: String, required: true }, installed: Boolean, busy: Boolean, operation: { type: String, default: '' }, progress: { type: Number, default: 0 } })
 const emit = defineEmits(['toggle'])
 </script>
 <template>
   <section :class="['model-info', { missing: !installed }]" aria-label="Model information">
-    <div class="model-info-head"><div><span class="model-info-label">Model</span><h4>{{ name }}</h4></div><button type="button" :class="['model-button', { uninstall: installed }]" :disabled="busy" @click="emit('toggle')">{{ busy ? `Working… ${progress}%` : installed ? 'Uninstall' : 'Install' }}</button></div>
+    <div class="model-info-head"><div><span class="model-info-label">Model</span><h4>{{ name }}</h4></div><button type="button" :class="['model-button', { uninstall: installed }]" :disabled="busy" @click="emit('toggle')">{{ busy ? (operation === 'install' ? `Installing… ${progress}%` : 'Uninstalling…') : installed ? 'Uninstall' : 'Install' }}</button></div>
     <dl><div><dt>Parameters</dt><dd>{{ parameters }}</dd></div><div><dt>Size</dt><dd>{{ size }}</dd></div></dl>
   </section>
 </template>

@@ -21,6 +21,7 @@ impl Catalog {
             CREATE TABLE scene_index (photo_id INTEGER PRIMARY KEY REFERENCES photos(id), status TEXT NOT NULL, model_version TEXT NOT NULL, error TEXT);
             CREATE TABLE custom_scene_classes (id INTEGER PRIMARY KEY, label TEXT NOT NULL COLLATE NOCASE UNIQUE, description TEXT NOT NULL);
             CREATE TABLE scene_config (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+            CREATE TABLE scene_builtin_overrides (builtin TEXT PRIMARY KEY, label TEXT NOT NULL, description TEXT NOT NULL);
             INSERT INTO scene_config VALUES(1,0);").unwrap();
         Self { db: Mutex::new(db), generations: Mutex::new(HashMap::new()) }
     }
@@ -72,6 +73,7 @@ impl Catalog {
             CREATE TRIGGER IF NOT EXISTS ocr_update AFTER UPDATE ON ocr_index BEGIN DELETE FROM ocr_fts WHERE rowid=old.photo_id; INSERT INTO ocr_fts(rowid,text) VALUES(new.photo_id,new.text); END;
             CREATE TRIGGER IF NOT EXISTS ocr_delete AFTER DELETE ON ocr_index BEGIN DELETE FROM ocr_fts WHERE rowid=old.photo_id; END;
             CREATE TRIGGER IF NOT EXISTS invalidate_ocr_on_change AFTER UPDATE OF modified,size ON photos WHEN OLD.modified IS NOT NEW.modified OR OLD.size IS NOT NEW.size BEGIN DELETE FROM ocr_index WHERE photo_id=NEW.id; END;
+            CREATE TABLE IF NOT EXISTS scene_builtin_overrides (builtin TEXT PRIMARY KEY, label TEXT NOT NULL, description TEXT NOT NULL);
             PRAGMA user_version = 1;")?;
         Ok(Self { db: Mutex::new(db), generations: Mutex::new(HashMap::new()) })
     }
