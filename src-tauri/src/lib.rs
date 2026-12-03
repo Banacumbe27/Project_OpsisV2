@@ -3,6 +3,8 @@ mod catalog;
 mod detector;
 mod indexer;
 mod scene;
+mod ocr;
+mod models;
 use tauri_plugin_opener::OpenerExt;
 use tauri::Manager;
 
@@ -105,7 +107,18 @@ fn open_system_trash() -> Result<(), String> {
 }
 
 #[derive(serde::Serialize)]
-struct PhotoInfo { size: u64, modified: Option<u64>, created: Option<u64>, dimensions: Option<(u32, u32)> }
+struct PhotoInfo { size: u64, modified: Option<u64>, created: Option<u64>, dimensions: Option<(u32, u32)>, exif: Vec<ExifEntry> }
+#[derive(serde::Serialize)]
+struct ExifEntry { name: String, value: String }
+fn photo_exif(path: &str) -> Vec<ExifEntry> {
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(data) = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)) else { return Vec::new() };
+    data.fields().filter(|field| field.ifd_num == exif::In::PRIMARY).filter_map(|field| {
+        let value = field.display_value().with_unit(&data).to_string();
+        if value.is_empty() || value.len() > 512 { return None }
+        Some(ExifEntry { name: field.tag.to_string(), value })
+    }).collect()
+}
 
 fn validate_photo(path: &str) -> Result<(), String> {
     let p = std::path::Path::new(path);
@@ -122,7 +135,19 @@ async fn photo_info(path: String) -> Result<PhotoInfo, String> {
         validate_photo(&path)?;
         let m = std::fs::metadata(&path).map_err(|e| e.to_string())?;
         let timestamp = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-        Ok(PhotoInfo { size: m.len(), modified: timestamp(m.modified()), created: timestamp(m.created()), dimensions: image::image_dimensions(&path).ok() })
+        Ok(PhotoInfo { size: m.len(), modified: timestamp(m.modified()), created: timestamp(m.created()), dimensions: image::image_dimensions(&path).ok(), exif: photo_exif(&path) })
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn export_edited_png(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        let target = std::path::Path::new(&path);
+        if !target.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("png")) || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Err("Expected a PNG file".into()); }
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(target).map_err(|e| format!("Could not create export (choose a new filename): {e}"))?;
+        if let Err(e) = file.write_all(&bytes) { drop(file); let _ = std::fs::remove_file(target); return Err(e.to_string()); }
+        Ok(())
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -168,10 +193,10 @@ fn validate_folder(path: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .setup(|app| { app.manage(catalog::Catalog::open(app.handle())?); app.manage(indexer::Indexer::new(app.handle().clone())); app.manage(scene::SceneWorker::new(app.handle().clone())); Ok(()) })
+        .setup(|app| { app.manage(models::ModelManager::default()); app.manage(catalog::Catalog::open(app.handle())?); app.manage(indexer::Indexer::new(app.handle().clone())); app.manage(scene::SceneWorker::new(app.handle().clone())); app.manage(ocr::OcrWorker::new(app.handle().clone())); Ok(()) })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![search::search, search::scan_photos, search::browse_folder, catalog::cached_photos, catalog::indexing_counts, indexer::configure_indexer, indexer::reindex_photos, indexer::retry_indexing, indexer::failed_indexing, indexer::indexed_tags, scene::configure_scenes, scene::scene_scores, scene::scene_counts, scene::failed_scenes, scene::reset_scenes, scene::custom_scenes, scene::save_custom_scenes, validate_folder, open_folder, reveal_photo, photo_info, copy_photo, trash_photos, open_system_trash, list_trashed_photos, open_full_disk_access_settings])
+        .invoke_handler(tauri::generate_handler![models::model_status, models::install_model, models::remove_model, ocr::configure_ocr, ocr::ocr_search, ocr::ocr_counts, ocr::reindex_ocr, search::search, search::scan_photos, search::browse_folder, catalog::cached_photos, catalog::indexing_counts, indexer::configure_indexer, indexer::reindex_photos, indexer::retry_indexing, indexer::failed_indexing, indexer::indexed_tags, scene::configure_scenes, scene::scene_scores, scene::scene_counts, scene::failed_scenes, scene::reset_scenes, scene::custom_scenes, scene::save_custom_scenes, validate_folder, open_folder, reveal_photo, photo_info, export_edited_png, copy_photo, trash_photos, open_system_trash, list_trashed_photos, open_full_disk_access_settings])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

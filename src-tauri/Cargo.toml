@@ -26,11 +26,13 @@ tauri-plugin-dialog = "2"
 walkdir = "2.5.1"
 trash = "5"
 image = "0.25"
+kamadak-exif = "0.6"
 arboard = "3"
 rusqlite = { version = "0.37", features = ["bundled"] }
 ort = { version = "=2.0.0-rc.15", features = ["ndarray"] }
 ndarray = "0.17"
 sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 
 

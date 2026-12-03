@@ -1,0 +1,18 @@
+{
+  "repository": "banacumbe27/opsis_models",
+  "revision": "808a2782250244b7fbdf5e277197e463c88d2f66",
+  "modules": {
+    "object": [
+      { "path": "object/yolo11n_object365.onnx", "size": 11192829, "sha256": "ed5cf646abcd8ac1ca28d4c5c2e0f07977c3493969758c05a0f666263cbaf579" }
+    ],
+    "scene": [
+      { "path": "scene/tinyclip.onnx", "size": 94071688, "sha256": "31d28cb07209533d10fc4fef73ac324ce17de6741a2372e7e1531a4ac8fdaeb2" },
+      { "path": "scene/tinyclip-tokenizer.json", "size": 3642073, "sha256": "6d9109cc838977f3ca94a379eec36aecc7c807e1785cd729660ca2fc0171fb35" }
+    ],
+    "text": [
+      { "path": "text/ppocrv6-det-s.onnx", "size": 9880512, "sha256": "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e" },
+      { "path": "text/ppocrv6-rec-s.onnx", "size": 21159378, "sha256": "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634" },
+      { "path": "text/ppocrv6-keys.txt", "size": 93655, "sha256": "769e7fa79bb297b5f18d8dbd149e364a45bc61f2b3f574e5ea836f0b261c23a6" }
+    ]
+  }
+}

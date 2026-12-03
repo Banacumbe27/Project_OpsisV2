@@ -66,6 +66,12 @@ impl Catalog {
                 DELETE FROM scene_scores WHERE photo_id = NEW.id;
                 DELETE FROM scene_index WHERE photo_id = NEW.id;
             END;
+            CREATE TABLE IF NOT EXISTS ocr_index (photo_id INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE, status TEXT NOT NULL, text TEXT NOT NULL, error TEXT, model_version TEXT NOT NULL);
+            CREATE VIRTUAL TABLE IF NOT EXISTS ocr_fts USING fts5(text, tokenize='unicode61 remove_diacritics 2');
+            CREATE TRIGGER IF NOT EXISTS ocr_insert AFTER INSERT ON ocr_index BEGIN INSERT INTO ocr_fts(rowid,text) VALUES(new.photo_id,new.text); END;
+            CREATE TRIGGER IF NOT EXISTS ocr_update AFTER UPDATE ON ocr_index BEGIN DELETE FROM ocr_fts WHERE rowid=old.photo_id; INSERT INTO ocr_fts(rowid,text) VALUES(new.photo_id,new.text); END;
+            CREATE TRIGGER IF NOT EXISTS ocr_delete AFTER DELETE ON ocr_index BEGIN DELETE FROM ocr_fts WHERE rowid=old.photo_id; END;
+            CREATE TRIGGER IF NOT EXISTS invalidate_ocr_on_change AFTER UPDATE OF modified,size ON photos WHEN OLD.modified IS NOT NEW.modified OR OLD.size IS NOT NEW.size BEGIN DELETE FROM ocr_index WHERE photo_id=NEW.id; END;
             PRAGMA user_version = 1;")?;
         Ok(Self { db: Mutex::new(db), generations: Mutex::new(HashMap::new()) })
     }

@@ -4,7 +4,7 @@ use tauri::{Emitter, Manager};
 use crate::{catalog::{Catalog, FolderRequest}, detector::{Detector, MODEL_VERSION}};
 
 pub struct Indexer { sender: Sender<Command> }
-enum Command { Configure(Vec<FolderRequest>, bool, String), Reindex(Vec<FolderRequest>), Retry(Vec<FolderRequest>) }
+enum Command { Stop(mpsc::Sender<()>), Configure(Vec<FolderRequest>, bool, String, f32), Reindex(Vec<FolderRequest>), Retry(Vec<FolderRequest>) }
 #[derive(Clone, serde::Serialize)]
 struct State { running: bool, paused: bool, error: Option<String> }
 struct Job { id: i64, path: String, modified: Option<i64>, size: Option<i64> }
@@ -35,10 +35,10 @@ fn fingerprint(path:&Path)->Result<(Option<i64>,Option<i64>),String> {
     let modified=m.modified().ok().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|v|i64::try_from(v.as_secs()).ok());
     Ok((modified,i64::try_from(m.len()).ok()))
 }
-fn process(catalog:&Catalog, detector:&mut Detector,job:&Job)->Result<(),String>{
+fn process(catalog:&Catalog, detector:&mut Detector,job:&Job,threshold:f32)->Result<(),String>{
     let path=Path::new(&job.path); let before=fingerprint(path)?;
     if before != (job.modified,job.size) { return Err("Photo changed since the last scan; rescan the folder.".into()) }
-    let tags=detector.detect(path)?;
+    let tags=detector.detect(path, threshold)?;
     if fingerprint(path)? != before { return Err("Photo changed during indexing; rescan the folder.".into()) }
     let mut db=catalog.db.lock().map_err(|e|e.to_string())?; let tx=db.transaction().map_err(|e|e.to_string())?;
     let updated=tx.execute("UPDATE photos SET indexing_status='indexed',model_version=?1 WHERE id=?2 AND indexing_status='pending' AND modified IS ?3 AND size IS ?4",params![MODEL_VERSION,job.id,job.modified,job.size]).map_err(|e|e.to_string())?;
@@ -55,21 +55,19 @@ fn mark_failed(catalog:&Catalog,job:&Job,error:&str)->Result<(),String>{
     if updated==1 { tx.execute("INSERT INTO index_errors(photo_id,message) VALUES(?1,?2) ON CONFLICT(photo_id) DO UPDATE SET message=excluded.message",params![job.id,error]).map_err(|e|e.to_string())?; }
     tx.commit().map_err(|e|e.to_string())
 }
-fn model_path(app:&tauri::AppHandle)->Result<PathBuf,String>{
-    #[cfg(debug_assertions)] { let path=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models/yolo11n_object365.onnx"); if path.is_file(){return Ok(path)} }
-    let path=app.path().resource_dir().map_err(|e|e.to_string())?.join("models/yolo11n_object365.onnx");
-    if path.is_file(){Ok(path)}else{Err("YOLO model file is missing.".into())}
-}
+fn model_path(app:&tauri::AppHandle)->Result<PathBuf,String>{crate::models::file_path(app,"object","yolo11n_object365.onnx")}
 impl Indexer {
+    pub fn stop(&self)->Result<(),String>{let(tx,rx)=mpsc::channel();self.sender.send(Command::Stop(tx)).map_err(|e|e.to_string())?;rx.recv().map_err(|e|e.to_string())}
     pub fn new(app:tauri::AppHandle)->Self {
         let (sender,receiver)=mpsc::channel();
         thread::spawn(move || {
-            let mut folders=Vec::new(); let mut paused=false; let mut detector:Option<Detector>=None; let mut mode=String::from("cpu"); let mut error:Option<String>;
+            let mut folders=Vec::new(); let mut paused=false; let mut detector:Option<Detector>=None; let mut mode=String::from("cpu"); let mut threshold=0.25_f32; let mut error:Option<String>;
             loop {
                 let mut command=match receiver.recv(){Ok(c)=>c,Err(_)=>break};
                 'handle: loop {
                     match command {
-                        Command::Configure(new_folders,new_paused,new_mode)=>{folders=new_folders;paused=new_paused;if mode != new_mode { detector=None; mode=new_mode; } error=None;},
+                        Command::Stop(done)=>{detector=None; paused=true; let _=done.send(()); error=None;},
+                        Command::Configure(new_folders,new_paused,new_mode,new_threshold)=>{folders=new_folders;paused=new_paused;threshold=new_threshold;if mode != new_mode { detector=None; mode=new_mode; } error=None;},
                         Command::Reindex(selected)=>{error=reset(&app.state::<Catalog>(),&selected,&["pending","indexed","failed"]).err();},
                         Command::Retry(selected)=>{error=reset(&app.state::<Catalog>(),&selected,&["failed"]).err();},
                     }
@@ -82,7 +80,7 @@ impl Indexer {
                         let Some(job)=jobs.pop_front() else {break};
                         if detector.is_none(){match model_path(&app).and_then(|p| Detector::load(&p, &mode)){Ok(d)=>detector=Some(d),Err(e)=>{error=Some(e);break}}}
                         let _=app.emit("index-progress",State{running:true,paused:false,error:None});
-                        if let Err(e)=process(&app.state::<Catalog>(),detector.as_mut().unwrap(),&job){if let Err(db_error)=mark_failed(&app.state::<Catalog>(),&job,&e){error=Some(db_error);break}}
+                        if let Err(e)=process(&app.state::<Catalog>(),detector.as_mut().unwrap(),&job,threshold){if let Err(db_error)=mark_failed(&app.state::<Catalog>(),&job,&e){error=Some(db_error);break}}
                         let _=app.emit("index-progress",State{running:true,paused:false,error:None});
                     }
                     if let Some(e)=&error{let _=app.emit("index-progress",State{running:false,paused,error:Some(e.clone())});}
@@ -96,7 +94,7 @@ impl Indexer {
     }
 }
 #[tauri::command]
-pub fn configure_indexer(state:tauri::State<'_,Indexer>,folders:Vec<FolderRequest>,paused:bool,device:String)->Result<(),String>{if !["auto", "cpu", "gpu"].contains(&device.as_str()) { return Err("Invalid processing device".into()); } state.sender.send(Command::Configure(folders,paused,device)).map_err(|e|e.to_string())}
+pub fn configure_indexer(state:tauri::State<'_,Indexer>,folders:Vec<FolderRequest>,paused:bool,device:String,confidence:f32)->Result<(),String>{if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) { return Err("Invalid confidence threshold".into()); } if !["auto", "cpu", "gpu"].contains(&device.as_str()) { return Err("Invalid processing device".into()); } state.sender.send(Command::Configure(folders,paused,device,confidence)).map_err(|e|e.to_string())}
 #[tauri::command]
 pub fn reindex_photos(state:tauri::State<'_,Indexer>,folders:Vec<FolderRequest>)->Result<(),String>{state.sender.send(Command::Reindex(folders)).map_err(|e|e.to_string())}
 #[tauri::command]
@@ -143,14 +141,13 @@ mod tests {
         }
         let folders=vec![FolderRequest{path:folder,recursive:false}];
         let job=eligible(&catalog,&folders,&["pending"]).unwrap().pop().unwrap();
-        let model=Path::new(env!("CARGO_MANIFEST_DIR")).join("models/yolo11n_object365.onnx");
-        let mut detector=Detector::load(&model, "cpu").unwrap();
-        process(&catalog,&mut detector,&job).unwrap();
+        let mut detector=Detector::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("models/yolo11n_object365.onnx"), "cpu").unwrap();
+        process(&catalog,&mut detector,&job,0.25).unwrap();
         assert_eq!(catalog.db.lock().unwrap().query_row("SELECT indexing_status FROM photos WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"indexed");
         assert_eq!(catalog.db.lock().unwrap().query_row("SELECT count(*) FROM photo_tags WHERE label='__stale_test__'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         reset(&catalog,&folders,&["indexed"]).unwrap();
         std::fs::write(&image_path,b"changed").unwrap();
-        assert!(process(&catalog,&mut detector,&job).unwrap_err().contains("changed"));
+        assert!(process(&catalog,&mut detector,&job,0.25).unwrap_err().contains("changed"));
         mark_failed(&catalog,&job,"changed").unwrap();
         assert_eq!(catalog.db.lock().unwrap().query_row("SELECT indexing_status FROM photos WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"failed");
         std::fs::remove_dir_all(temp).unwrap();

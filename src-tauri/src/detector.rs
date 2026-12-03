@@ -6,7 +6,6 @@ use sha2::{Digest, Sha256};
 
 pub const MODEL_VERSION: &str = "yolo11n-objects365-ed5cf646-v1-c025";
 const SIZE: u32 = 640;
-const THRESHOLD: f32 = 0.25;
 
 pub struct Detector { session: Session, labels: Vec<String>, _environment: ort::environment::Environment }
 
@@ -22,7 +21,7 @@ impl Detector {
         if labels.len() != 365 { return Err("Unexpected number of model labels.".into()); }
         Ok(Self { session, labels, _environment: environment })
     }
-    pub fn detect(&mut self, path: &Path) -> Result<Vec<(String, f32)>, String> {
+    pub fn detect(&mut self, path: &Path, threshold: f32) -> Result<Vec<(String, f32)>, String> {
         let reader = image::ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
         let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
         let (image_width, image_height) = decoder.dimensions();
@@ -46,7 +45,7 @@ impl Detector {
         let mut best: HashMap<usize, f32> = HashMap::new();
         for i in 0..8400 {
             let Some((class, score)) = (0..self.labels.len()).map(|class| (class, values[(4+class)*8400+i])).max_by(|a,b| a.1.total_cmp(&b.1)) else { continue };
-            if score.is_finite() && (THRESHOLD..=1.0).contains(&score) { best.entry(class).and_modify(|v| *v = v.max(score)).or_insert(score); }
+            if score.is_finite() && (threshold..=1.0).contains(&score) { best.entry(class).and_modify(|v| *v = v.max(score)).or_insert(score); }
         }
         let mut tags: Vec<_> = best.into_iter().map(|(class, score)| (self.labels[class].clone(), score)).collect();
         tags.sort_by(|a,b| a.0.cmp(&b.0));
@@ -61,7 +60,7 @@ mod tests {
     fn identifies_person_in_sample() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut detector = Detector::load(&root.join("models/yolo11n_object365.onnx"), "cpu").unwrap();
-        let tags = detector.detect(&root.join("../src/assets/sample_photos/IMG_0025.jpg")).unwrap();
+        let tags = detector.detect(&root.join("../src/assets/sample_photos/IMG_0025.jpg"), 0.25).unwrap();
         assert!(tags.iter().any(|(label, score)| label == "Person" && *score >= 0.25), "tags: {tags:?}");
     }
 }
