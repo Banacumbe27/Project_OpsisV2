@@ -85,6 +85,7 @@ impl Indexer {
                     }
                     if let Some(e)=&error{let _=app.emit("index-progress",State{running:false,paused,error:Some(e.clone())});}
                     if let Some(next) = next_command { command = next; continue 'handle; }
+                    detector = None;
                     let _=app.emit("index-progress",State{running:false,paused,error:error.clone()});
                     break;
                 }

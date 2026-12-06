@@ -6,10 +6,13 @@ import PhotoEditor from './PhotoEditor.vue'
 import { photoFilter, toneCurve } from './photoFilter'
 
 const props = defineProps({ photos: { type: Array, default: () => [] }, settings: { type: Object, required: true }, readOnly: { type: Boolean, default: false }, objectTags: { type: Object, default: () => ({}) }, sceneTags: { type: Object, default: () => ({}) }, topK: { type: Number, default: 3 }, threshold: { type: Number, default: null } })
-const emit = defineEmits(['photos-changed', 'search-tag'])
+const emit = defineEmits(['photos-changed', 'search-tag', 'activity'])
 const selected = ref(new Set())
+const gridElement = ref(null)
+let actionBusy = false
 let anchor = null
 function selectPhoto(event, photo) {
+  event.currentTarget.focus({ preventScroll: true })
   const index = props.photos.findIndex(item => item.path === photo.path)
   const anchorIndex = props.photos.findIndex(item => item.path === anchor)
   if (event.shiftKey && anchorIndex !== -1) {
@@ -76,7 +79,6 @@ function navigatePreview(direction) {
   if (info.value) showInfo(preview.value)
 }
 
-const message = ref('')
 const info = ref(null)
 const infoObjects = computed(() => info.value ? (props.objectTags[info.value.photo.path] || []) : [])
 const infoScenes = computed(() => {
@@ -88,15 +90,14 @@ const infoScenes = computed(() => {
 function searchTag(label, type) { info.value = null; preview.value = null; emit('search-tag', { label, type }) }
 let trigger = null
 
-async function showMenu(event, photo) {
+async function showMenu(event, photo, fromViewer = false) {
   event.preventDefault()
   if (props.readOnly) return
-  trigger = event.currentTarget
-  if (!selected.value.has(photo.path)) { selected.value = new Set([photo.path]); anchor = photo.path }
-  message.value = ''
+  if (!fromViewer) trigger = event.currentTarget
+  if (fromViewer || !selected.value.has(photo.path)) { selected.value = new Set([photo.path]); anchor = photo.path }
   const keyboard = event.type === 'keydown'
-  const bounds = trigger.getBoundingClientRect()
-  menu.value = { photo, x: keyboard ? bounds.left : event.clientX, y: keyboard ? bounds.bottom : event.clientY }
+  const bounds = event.currentTarget.getBoundingClientRect()
+  menu.value = { photo, fromViewer, x: keyboard ? bounds.left : event.clientX, y: keyboard ? bounds.bottom : event.clientY }
   await nextTick()
   if (!menu.value || !menuElement.value) return
   const rect = menuElement.value.getBoundingClientRect()
@@ -111,9 +112,17 @@ function closeMenu(restore = false) {
 }
 function onPointer(event) { if (menu.value && !menuElement.value?.contains(event.target)) closeMenu() }
 function onKey(event) {
+  const focused = document.activeElement
+  const onGrid = gridElement.value?.contains(focused) || menuElement.value?.contains(focused)
+  if (!props.readOnly && !preview.value && !info.value && !editingPhoto.value && !actionBusy && onGrid && selected.value.size && !event.repeat && !event.altKey) {
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)
+    const remove = isMac ? event.metaKey && !event.ctrlKey && event.key === 'Backspace' : !event.ctrlKey && !event.metaKey && event.key === 'Delete'
+    const copy = (isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && event.key.toLowerCase() === 'c' && selected.value.size === 1
+    if ((remove || copy) && !event.shiftKey) { event.preventDefault(); const photo = props.photos.find(item => selected.value.has(item.path)); if (photo) action(remove ? 'trash' : 'copy', photo); return }
+  }
   if (preview.value && !editingPhoto.value && (event.metaKey || event.ctrlKey) && ['+', '=', '-', '_', '0'].includes(event.key)) { event.preventDefault(); changeZoom(event.key === '0' ? 1 : zoom.value * (event.key === '-' || event.key === '_' ? 0.8 : 1.25), pointer.value); return }
   if (editingPhoto.value) { if (event.key === 'Escape') editingPhoto.value = false; return }
-  if (preview.value && !event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) { event.preventDefault(); navigatePreview(event.key === 'ArrowLeft' ? -1 : 1); return }
+  if (preview.value && !menu.value && !event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) { event.preventDefault(); navigatePreview(event.key === 'ArrowLeft' ? -1 : 1); return }
   if (event.key === 'Escape') {
     if (menu.value) { event.preventDefault(); closeMenu(true) }
     else if (info.value) { info.value = null; nextTick(() => document.querySelector('.preview-info')?.focus() || trigger?.focus()) }
@@ -137,25 +146,32 @@ async function showInfo(photo) {
     if (info.value?.photo.path === photo.path) info.value = { photo, error: String(e) }
   }
 }
-async function action(kind) {
-  const photo = menu.value.photo
+async function action(kind, selectedPhoto = null) {
+  if (actionBusy) return
+  const photo = selectedPhoto || menu.value?.photo
+  if (!photo) return
   const paths = [...selected.value]
+  const fromViewer = !!menu.value?.fromViewer
   closeMenu()
+  actionBusy = true
   try {
     if (kind === 'view') { preview.value = photo; return }
     if (kind === 'reveal') await invoke('reveal_photo', { path: photo.path })
     if (kind === 'info') { await showInfo(photo); return }
-    if (kind === 'copy') { await invoke('copy_photo', { path: photo.path }); message.value = 'Image copied.' }
+    if (kind === 'copy') { await invoke('copy_photo', { path: photo.path }); emit('activity', { message: 'Image copied.', type: 'success' }) }
     if (kind === 'trash') {
       const accepted = await confirm(`Move ${paths.length === 1 ? 'this photo' : `${paths.length} photos`} to the system Trash?`, { title: 'Move to Trash', kind: 'warning', okLabel: 'Move to Trash', cancelLabel: 'Cancel' })
       if (!accepted) return
       const failures = await invoke('trash_photos', { paths })
+      if (!failures.length && preview.value?.path === photo.path) { preview.value = null; info.value = null }
       emit('photos-changed')
       selected.value = new Set()
-      message.value = failures.length ? `Some photos could not be moved: ${failures.join('; ')}` : `${paths.length === 1 ? 'Photo' : `${paths.length} photos`} moved to Trash.`
+      emit('activity', { message: failures.length ? `Some photos could not be moved: ${failures.join('; ')}` : `${paths.length === 1 ? 'Photo' : `${paths.length} photos`} moved to Trash.`, type: failures.length ? 'error' : 'success' })
     }
-  } catch (e) { if (kind === 'info') info.value = null; message.value = `Action failed: ${String(e)}` }
-  trigger?.focus()
+  } catch (e) { if (kind === 'info') info.value = null; emit('activity', { message: `Action failed: ${String(e)}`, type: 'error' }) }
+  finally { actionBusy = false }
+  if (fromViewer && preview.value) document.querySelector('.preview-info')?.focus()
+  else trigger?.focus()
 }
 function dismissOnScroll() { closeMenu() }
 onMounted(() => { document.addEventListener('pointerdown', onPointer); document.addEventListener('keydown', onKey); window.addEventListener('scroll', dismissOnScroll, true); window.addEventListener('resize', dismissOnScroll) })
@@ -163,7 +179,7 @@ onBeforeUnmount(() => { if (previousBodyOverflow !== null) document.body.style.o
 </script>
 
 <template>
-    <div :class="settings.mode === 'list' ? 'view-list' : 'view-grid'" :style="{ '--columns': settings.columns }">
+    <div ref="gridElement" :class="settings.mode === 'list' ? 'view-list' : 'view-grid'" :style="{ '--columns': settings.columns }">
     <figure v-for="photo in photos" :key="photo.url" :class="['photo', { selected: selected.has(photo.path) }]" tabindex="0" role="button" :aria-pressed="selected.has(photo.path)" :aria-label="readOnly ? photo.name : `${photo.name}, open photo actions with Shift+F10`" @click="selectPhoto($event, photo)" @dblclick="trigger = $event.currentTarget; preview = photo" @keydown.enter.prevent="selectPhoto($event, photo)" @keydown.space.prevent="selectPhoto($event, photo)" @contextmenu="showMenu($event, photo)" @keydown.shift.f10.prevent="showMenu($event, photo)" @keydown.context-menu.prevent="showMenu($event, photo)">
       <img :src="photo.url" :alt="photo.name" loading="lazy">
       <figcaption v-if="settings.mode === 'list'"><strong>{{ photo.name }}</strong><span>{{ photo.modified != null ? new Date(photo.modified * 1000).toLocaleDateString() : 'Date unavailable' }}</span><span>{{ photo.size != null ? `${(photo.size / 1024 / 1024).toFixed(2)} MB` : 'Size unavailable' }}</span><span>{{ photo.name.split('.').pop().toUpperCase() }}</span></figcaption>
@@ -171,7 +187,7 @@ onBeforeUnmount(() => { if (previousBodyOverflow !== null) document.body.style.o
     </div>
   <Teleport to="body">
     <div v-if="menu" ref="menuElement" class="photo-menu" role="menu" aria-label="Photo actions" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @keydown="menuKey">
-      <template v-if="selected.size === 1"><button role="menuitem" @click="action('view')">Open</button>
+      <template v-if="selected.size === 1"><button v-if="!menu.fromViewer" role="menuitem" @click="action('view')">Open</button>
       <button role="menuitem" @click="action('info')">ⓘ &nbsp;View info</button>
       <button role="menuitem" @click="action('copy')">Copy</button>
       <button role="menuitem" @click="action('reveal')">Show in Finder</button></template>
@@ -188,8 +204,8 @@ onBeforeUnmount(() => { if (previousBodyOverflow !== null) document.body.style.o
         <section class="info-section"><h3>EXIF</h3><dl v-if="info.exif?.length" class="info-details exif-details"><template v-for="(field, index) in info.exif" :key="index"><dt>{{ field.name }}</dt><dd>{{ field.value }}</dd></template></dl><p v-else class="info-muted">No EXIF metadata available.</p></section>
       </template>
     </aside>
-    <div v-if="preview" class="preview-overlay" @click.self="preview = null" role="dialog" aria-modal="true" :aria-label="preview.name">
-<svg width="0" height="0" aria-hidden="true" style="position:absolute"><filter id="viewer-tone" color-interpolation-filters="sRGB"><feComponentTransfer><feFuncR type="table" :tableValues="toneCurve(photoEdits[preview.path])"/><feFuncG type="table" :tableValues="toneCurve(photoEdits[preview.path])"/><feFuncB type="table" :tableValues="toneCurve(photoEdits[preview.path])"/></feComponentTransfer></filter></svg>
+    <div v-if="preview" class="preview-overlay" @contextmenu.prevent="showMenu($event, preview, true)" @click.self="preview = null" role="dialog" aria-modal="true" :aria-label="preview.name">
+<svg width="0" height="0" aria-hidden="true" style="position:absolute"><filter id="viewer-tone" color-interpolation-filters="sRGB"><feComponentTransfer><feFuncR type="table" :tableValues="toneCurve(photoEdits[preview.path], 'r')"/><feFuncG type="table" :tableValues="toneCurve(photoEdits[preview.path], 'g')"/><feFuncB type="table" :tableValues="toneCurve(photoEdits[preview.path], 'b')"/></feComponentTransfer></filter></svg>
       <button v-if="!readOnly" class="preview-edit" type="button" @click="editingPhoto = true">Edit</button>
       <button class="preview-info" type="button" aria-label="View photo information" @click="showInfo(preview)">ⓘ</button>
       <button class="preview-close" aria-label="Close photo" @click="preview = null; nextTick(() => trigger?.focus())">×</button>
@@ -199,7 +215,6 @@ onBeforeUnmount(() => { if (previousBodyOverflow !== null) document.body.style.o
       <div class="preview-name">{{ preview.name }}</div>
     </div>
     <PhotoEditor v-if="editingPhoto && preview" :photo="preview" :initial="photoEdits[preview.path]" @cancel="editingPhoto = false" @save="savePhotoEdits" />
-    <p v-if="message" class="photo-message" role="status">{{ message }} <button aria-label="Dismiss" @click="message = ''">×</button></p>
   </Teleport>
 </template>
 

@@ -1,9 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
-import { confirm } from '@tauri-apps/plugin-dialog'
-import { onMounted, onBeforeUnmount } from 'vue'
 import IndexProgress from './IndexProgress.vue'
 import ModelInfoCard from './ModelInfoCard.vue'
 import SceneClasses from './SceneClasses.vue'
@@ -11,36 +8,15 @@ import objectLabels from '../src-tauri/models/labels.json'
 import scenePrompts from '../src-tauri/models/scene-prompts.json'
 import { modelEnabled, foldersForModel } from './aiFolderSettings'
 
-const props = defineProps({ folders: { type: Array, required: true }, scanning: Boolean, preferences: { type: Object, required: true }, worker: { type: Object, required: true }, sceneWorker: { type: Object, required: true }, ocrWorker: { type: Object, required: true }, modelStatus: { type: Object, required: true }, revision: Number })
-const emit = defineEmits(['open-library', 'toggle-object-pause', 'toggle-scene-pause', 'reindex', 'retry', 'reset-scenes', 'custom-scenes-changed', 'model-changed'])
+const props = defineProps({ folders: { type: Array, required: true }, scanning: Boolean, preferences: { type: Object, required: true }, worker: { type: Object, required: true }, sceneWorker: { type: Object, required: true }, ocrWorker: { type: Object, required: true }, modelStatus: { type: Object, required: true }, busyModules: { type: Object, required: true }, modelProgress: { type: Object, required: true }, modelError: { type: String, default: '' }, revision: Number })
+const emit = defineEmits(['open-library', 'toggle-object-pause', 'toggle-scene-pause', 'reindex', 'retry', 'reset-scenes', 'custom-scenes-changed', 'model-changed', 'change-model'])
 const preferences = computed(() => props.preferences)
-const busyModules = ref({})
-const modelProgress = ref({})
-const modelError = ref('')
-let stopModelProgress
-onMounted(async () => { stopModelProgress = await listen('model-download-progress', event => { if (busyModules.value[event.payload.module] === 'install') modelProgress.value = { ...modelProgress.value, [event.payload.module]: Math.round(event.payload.downloaded / event.payload.total * 100) } }) })
-onBeforeUnmount(() => stopModelProgress?.())
-async function changeModel(module, install) {
-  if (busyModules.value[module]) return
-  if (!install) {
-    const name = { object: 'YOLO11n Objects365', scene: 'TinyCLIP 8M', text: 'PP-OCRv6 Small' }[module]
-    const accepted = await confirm(`Uninstall ${name}? Existing indexing data will be kept.`, { title: `Uninstall ${name}`, kind: 'warning', okLabel: 'Uninstall', cancelLabel: 'Cancel' })
-    if (!accepted) return
-  }
-  busyModules.value = { ...busyModules.value, [module]: install ? 'install' : 'remove' }; modelProgress.value = { ...modelProgress.value, [module]: 0 }; modelError.value = '' 
-  try {
-    if (!install) { if (module === 'object') preferences.value.objectPaused = true; else if (module === 'scene') preferences.value.scenePaused = true; else preferences.value.ocrEnabled = false }
-    await invoke(install ? 'install_model' : 'remove_model', { module })
-    const status = await invoke('model_status')
-    emit('model-changed', status)
-  } catch (error) { modelError.value = String(error) }
-  finally { const next = { ...busyModules.value }; delete next[module]; busyModules.value = next }
-}
+function changeModel(module, install) { emit('change-model', module, install) }
 const objectOpen = ref(false)
 const sceneOpen = ref(false)
 const ocrOpen = ref(false)
 const ocrCounts = ref(null)
-const ocrFolders = computed(() => props.folders.filter(f => f.enabled && f.path.trim() && !f.error).map(f => ({ path: f.path, recursive: f.recursive !== false })))
+const ocrFolders = computed(() => foldersForModel(props.folders, preferences.value, 'text'))
 const ocrComplete = computed(() => ocrCounts.value && ocrCounts.value.indexed > 0 && !ocrCounts.value.pending && !ocrCounts.value.failed && !props.ocrWorker.running && !props.ocrWorker.error && !props.scanning)
 let ocrRequest = 0
 watch(() => [JSON.stringify(ocrFolders.value), props.revision], async () => { const id = ++ocrRequest; try { const result = await invoke("ocr_counts", { folders: ocrFolders.value }); if (id === ocrRequest) ocrCounts.value = result } catch (e) { if (id === ocrRequest) ocrCounts.value = null } }, { immediate: true })
@@ -98,8 +74,8 @@ async function toggleFailures() {
 <template>
   <section class="ai-settings">
     <p v-if="modelError" role="alert" class="help">{{ modelError }}</p><div class="ai-block model-row"><h4>Processing device</h4><select v-model="preferences.device" aria-label="Processing device"><option value="auto">Auto</option><option value="gpu">GPU</option><option value="cpu">CPU</option></select></div><p v-if="worker.error || sceneWorker.error" class="help" role="alert">{{ worker.error || sceneWorker.error }}</p><div class="index-folders">
-      <table><thead><tr><th scope="col">Folder</th><th scope="col">Scene</th><th scope="col">Object</th></tr></thead>
-        <tbody><tr v-for="(folder, i) in visibleFolders" :key="`${folder.path}-${i}`" :class="{ 'folder-disabled': !folder.enabled }"><td :title="folder.path"><span class="folder-name">{{ folder.path }}</span><small v-if="folder.error && folder.enabled">Unavailable</small></td><td><input type="checkbox" :checked="folder.enabled && modelEnabled(preferences, folder.path, 'scene')" :disabled="!folder.enabled" :aria-label="`Index scenes in ${folder.path}`" @change="setFolderModel(folder.path, 'scene', $event.target.checked)"></td><td><input type="checkbox" :checked="folder.enabled && modelEnabled(preferences, folder.path, 'object')" :disabled="!folder.enabled" :aria-label="`Index objects in ${folder.path}`" @change="setFolderModel(folder.path, 'object', $event.target.checked)"></td></tr></tbody>
+      <table><thead><tr><th scope="col">Folder</th><th scope="col">Scene</th><th scope="col">Object</th><th scope="col">Text</th></tr></thead>
+        <tbody><tr v-for="(folder, i) in visibleFolders" :key="`${folder.path}-${i}`" :class="{ 'folder-disabled': !folder.enabled }"><td :title="folder.path"><span class="folder-name">{{ folder.path }}</span><small v-if="folder.error && folder.enabled">Unavailable</small></td><td><input type="checkbox" :checked="folder.enabled && modelEnabled(preferences, folder.path, 'scene')" :disabled="!folder.enabled" :aria-label="`Index scenes in ${folder.path}`" @change="setFolderModel(folder.path, 'scene', $event.target.checked)"></td><td><input type="checkbox" :checked="folder.enabled && modelEnabled(preferences, folder.path, 'object')" :disabled="!folder.enabled" :aria-label="`Index objects in ${folder.path}`" @change="setFolderModel(folder.path, 'object', $event.target.checked)"></td><td><input type="checkbox" :checked="folder.enabled && modelEnabled(preferences, folder.path, 'text')" :disabled="!folder.enabled" :aria-label="`Index text in ${folder.path}`" @change="setFolderModel(folder.path, 'text', $event.target.checked)"></td></tr></tbody>
       </table><p v-if="!visibleFolders.length" class="empty-folders">Add a folder in <button class="library-link" type="button" @click="emit('open-library')">Library settings</button>.</p>
     </div>
     <section class="model-section"><div :class="['model-header', { 'model-unavailable': !modelStatus.object }]"><span class="model-name">Object Indexing</span><IndexProgress compact :counts="counts" :enabled="preferences.objectEnabled" :paused="preferences.objectPaused" :running="worker.running" :scanning="scanning" :error="worker.error || countsError" :folders="objectFolders.length" /><button type="button" class="pause-button" :disabled="!modelStatus.object || (objectComplete && !preferences.objectPaused)" :aria-label="objectComplete && !preferences.objectPaused ? 'Object indexing complete' : preferences.objectPaused ? 'Resume object indexing' : 'Pause object indexing'" :title="objectComplete && !preferences.objectPaused ? null : preferences.objectPaused ? 'Resume object indexing' : 'Pause object indexing'" @click="emit('toggle-object-pause')"><svg v-if="objectComplete && !preferences.objectPaused" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg><svg v-else-if="preferences.objectPaused" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15L19 12z"/></svg><svg v-else viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg></button><button type="button" class="pause-button reindex-button" :disabled="!modelStatus.object || !objectFolders.length" aria-label="Reindex object photos" title="Reindex object photos" @click="emit('reindex')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0 .2 4"/><path d="M20 4v7h-7"/></svg></button><button type="button" class="expand-button" :aria-expanded="objectOpen" aria-controls="object-settings" aria-label="Toggle object settings" @click="objectOpen = !objectOpen"><svg :class="['chevron', { rotated: objectOpen }]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button></div><div v-show="objectOpen" id="object-settings" class="model-content">
